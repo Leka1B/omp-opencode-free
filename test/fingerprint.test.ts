@@ -138,6 +138,20 @@ test("duplicate and invalid env blocks collapse to one valid block", () => {
 	assert.equal(messages.length, 3);
 });
 
+test("a stray env tag beside a valid block is stripped", () => {
+	const system = "You are helpful.\n\n<env>Working directory: /a</env></env>";
+	const body: Record<string, unknown> = {
+		messages: [{ role: "system", content: system }],
+	};
+
+	const out = applyOpenCodeFingerprint(body, "/elsewhere").body;
+	const messages = out.messages as Array<Record<string, any>>;
+	const text = messages[0].content as string;
+	assert.equal(text.match(/<env>/g)?.length, 1);
+	assert.equal(text.match(/<\/env>/g)?.length, 1);
+	assert.match(text, /Working directory: \/a/);
+});
+
 test("an injected websearch call is dropped from events and the terminal message", () => {
 	const injected = new Set(["websearch"]);
 	const dropped = new Set<number>();

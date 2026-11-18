@@ -20,7 +20,7 @@ async function lookupUserAgent(): Promise<string> {
 	try {
 		const response = await fetch(REGISTRY_URL, {
 			headers: { Accept: "application/json" },
-			signal: AbortSignal.timeout(5000),
+			signal: AbortSignal.timeout(1500),
 		});
 		if (!response.ok) return `opencode/${FALLBACK_VERSION}`;
 		const body: unknown = await response.json();

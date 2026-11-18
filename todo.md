@@ -44,15 +44,15 @@ Load assumed: one developer machine, one OMP session, sometimes the `opencode` C
 
 ## Nice to have
 
-- [ ] **Stray env tag survives** — `src/fingerprint.ts:272`
+- [x] **Stray env tag survives** — `src/fingerprint.ts:272`
   - `<env>Working directory: /a</env></env>` keeps the extra closing tag, contradicting "drop every stray tag".
   - Fix: check for extra tags before the early return, or always run the strip keeping the carrying pair.
 
-- [ ] **`tools.length > 0` is always true** — `src/fingerprint.ts:331`
+- [x] **`tools.length > 0` is always true** — `src/fingerprint.ts:331`
   - The roster adds at least one tool, so the guard never varies.
   - Fix: drop the `if`.
 
-- [ ] **First request can wait 5 s for the version lookup** — `src/identity.ts:19-24`, `37-40`
+- [x] **First request can wait 5 s for the version lookup** — `src/identity.ts:19-24`, `37-40`
   - The npm registry lookup is awaited with a 5 s timeout; the fallback UA works.
   - Fix: shorten the timeout (~1.5 s), or don't await the lookup for the first request.
 

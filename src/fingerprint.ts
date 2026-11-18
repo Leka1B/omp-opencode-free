@@ -269,7 +269,8 @@ function ensureEnvBlock(body: Record<string, unknown>, cwd: string): void {
 	});
 	const carrying = blocks.find((block) => WORKING_DIRECTORY_RE.test(block.body));
 	if (carrying !== undefined) {
-		if (blocks.length === 1) return;
+		const stray = segments.some((s) => s.read().replace(ENV_PAIR_RE, "").match(ENV_TAG_RE));
+		if (blocks.length === 1 && !stray) return;
 		segments.forEach((segment, index) => {
 			segment.write(stripEnvBlocks(segment.read(), carrying.segment === index ? carrying : undefined));
 		});
@@ -328,11 +329,9 @@ export function applyOpenCodeFingerprint(
 		delete (openrouter as Record<string, unknown>).transforms;
 	}
 	if (injectedTools.size > 0 && out.tool_choice === undefined) out.tool_choice = "auto";
-	if (tools.length > 0) {
-		delete out.temperature;
-		delete out.top_p;
-		delete out.reasoning_effort;
-	}
+	delete out.temperature;
+	delete out.top_p;
+	delete out.reasoning_effort;
 	if (out.max_completion_tokens !== undefined) delete out.max_tokens;
 
 	return { body: out, injectedTools };
