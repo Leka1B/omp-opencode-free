@@ -78,17 +78,12 @@ function streamSimple(
 }
 
 export default function opencodeConsole(pi: ExtensionAPI): void {
-	const config = {
-		name: "OpenCode Console",
-		kind: "chat",
-		website: "https://opencode.ai/console",
+	const config: ProviderConfig = {
 		baseUrl: BASE_URL,
 		api: API_ID,
 		apiKey: "external-opencode-console",
-		dynamicModelsCacheTtlMs: 24 * 60 * 60 * 1000,
-		dynamicModelsAuthoritative: true,
 		fetchDynamicModels: () => fetchOpenCodeModels(),
 		streamSimple,
-	} as ProviderConfig;
+	};
 	pi.registerProvider(PROVIDER_ID, config);
 }

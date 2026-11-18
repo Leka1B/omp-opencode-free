@@ -1,3 +1,37 @@
+import { createHash } from "node:crypto";
+import { register } from "node:module";
+
+// Node cannot import the host packages' Bun-targeted TypeScript directly, so
+// the loader handles their modules and this shim covers the Bun globals they
+// read on import (pi-ai's stream module reads Bun.env).
+register("./ts-loader.mjs", import.meta.url);
+
+class CryptoHasher {
+	#hash;
+	#encoding;
+	constructor(algorithm = "sha256", encoding) {
+		this.#hash = createHash(algorithm);
+		this.#encoding = encoding;
+	}
+	update(value) {
+		this.#hash.update(value);
+		return this;
+	}
+	digest(encoding) {
+		const value = this.#hash.digest(this.#encoding ?? "buffer");
+		return encoding === "hex" ? value.toString("hex") : value;
+	}
+}
+
+globalThis.Bun ??= {
+	env: process.env,
+	hash: (value) =>
+		Number.parseInt(createHash("sha1").update(typeof value === "string" ? value : String(value)).digest("hex").slice(0, 8), 16),
+	sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+	CryptoHasher,
+	SHA256: { hash: (value) => createHash("sha256").update(value).digest("hex") },
+};
+
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";

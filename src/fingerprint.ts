@@ -327,7 +327,7 @@ export function applyOpenCodeFingerprint(
 	if (openrouter && typeof openrouter === "object" && !Array.isArray(openrouter)) {
 		delete (openrouter as Record<string, unknown>).transforms;
 	}
-	if (injectedTools.size > 0) out.tool_choice = "auto";
+	if (injectedTools.size > 0 && out.tool_choice === undefined) out.tool_choice = "auto";
 	if (tools.length > 0) {
 		delete out.temperature;
 		delete out.top_p;
@@ -350,8 +350,22 @@ function isToolCall(block: AssistantMessage["content"][number]): block is ToolCa
 
 /** Clone a terminal message, dropping placeholder calls and their toolUse stop. */
 function stripInjectedCalls(message: AssistantMessage, injectedTools: ReadonlySet<string>): AssistantMessage {
-	const content = message.content.filter((block) => !(isToolCall(block) && isInjected(block.name, injectedTools)));
+	const dropped: string[] = [];
+	const content = message.content.filter((block) => {
+		if (!isToolCall(block) || !isInjected(block.name, injectedTools)) return true;
+		dropped.push(block.name);
+		return false;
+	});
 	const stopReason = !content.some(isToolCall) && message.stopReason === "toolUse" ? "stop" : message.stopReason;
+	// A tool-only reply would otherwise surface as an empty answer; a surviving
+	// genuine call keeps the turn alive, so it needs no note.
+	if (
+		dropped.length > 0 &&
+		!content.some(isToolCall) &&
+		!content.some((block) => block.type === "text" && block.text.trim() !== "")
+	) {
+		content.push({ type: "text", text: `[dropped unavailable tool call: ${[...new Set(dropped)].join(", ")}]` });
+	}
 	return { ...message, content, stopReason };
 }
 

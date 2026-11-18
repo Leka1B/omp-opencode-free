@@ -25,7 +25,7 @@ const REFRESH_AHEAD_MS = 5 * 60_000;
 const REFRESH_TIMEOUT_MS = 30_000;
 const DEFAULT_SERVER = "https://opencode.ai/console";
 const CREDENTIAL_QUERY =
-	"SELECT id, value FROM credential WHERE integration_id = 'opencode' ORDER BY active DESC, time_created DESC, id DESC LIMIT 1";
+	"SELECT id, value, active FROM credential WHERE integration_id = 'opencode' ORDER BY COALESCE(active, 1) DESC, time_created DESC, id DESC LIMIT 1";
 
 interface StoredValue {
 	type?: unknown;
@@ -86,9 +86,9 @@ function readActiveRow(): StoredRow {
 	try {
 		db = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
 		const row = db.prepare(CREDENTIAL_QUERY).get() as
-			| { id?: unknown; value?: unknown }
+			| { id?: unknown; value?: unknown; active?: unknown }
 			| undefined;
-		if (!row) {
+		if (!row || row.active === 0) {
 			throw loginError("No active OpenCode Console credential.");
 		}
 		if (typeof row.id !== "string" || typeof row.value !== "string") {
@@ -136,6 +136,21 @@ function freshOAuthCredential(row: StoredRow, value: StoredValue): OpenCodeCrede
 		return { id: row.id, accessToken: access };
 	}
 	return null;
+}
+
+function usableCredential(row: StoredRow): OpenCodeCredential | null {
+	const value = parseStored(row);
+	return keyCredential(row, value) ?? freshOAuthCredential(row, value);
+}
+
+/** Re-read the active row; null when storage is unreadable or the credential is unusable. */
+function reloadUsableCredential(): OpenCodeCredential | null {
+	try {
+		return usableCredential(readActiveRow());
+	} catch (error) {
+		if (error instanceof OpenCodeAuthError) return null;
+		throw error;
+	}
 }
 
 const refreshFlights = new Map<string, Promise<OpenCodeCredential>>();
@@ -193,6 +208,8 @@ async function refresh(row: StoredRow, value: StoredValue): Promise<OpenCodeCred
 	}
 
 	if (response.status === 400 || response.status === 401) {
+		const usable = reloadUsableCredential();
+		if (usable) return usable;
 		throw loginError("The OpenCode Console login is no longer valid.");
 	}
 	if (!response.ok) {
@@ -206,6 +223,8 @@ async function refresh(row: StoredRow, value: StoredValue): Promise<OpenCodeCred
 		throw retryError("The OpenCode Console token service returned an unreadable response.");
 	}
 	if (payload.error === "invalid_grant") {
+		const usable = reloadUsableCredential();
+		if (usable) return usable;
 		throw loginError("The OpenCode Console login is no longer valid.");
 	}
 	const access = nonEmptyString(payload.access_token);
@@ -222,7 +241,7 @@ async function refresh(row: StoredRow, value: StoredValue): Promise<OpenCodeCred
 		expires: Date.now() + expiresIn * 1000,
 	};
 	const stored = persist(row, nextValue);
-	return stored ?? reloadAfterConflict(row);
+	return stored ?? reloadAfterConflict();
 }
 
 /** Compare-and-swap against the exact JSON this refresh started from. */
@@ -246,20 +265,8 @@ function persist(row: StoredRow, value: StoredValue): OpenCodeCredential | null 
 }
 
 /** A concurrent login/refresh won the CAS: use its row when it is usable. */
-function reloadAfterConflict(row: StoredRow): OpenCodeCredential {
-	const current = readActiveRow();
-	if (current.id !== row.id) {
-		const value = parseStored(current);
-		const key = keyCredential(current, value);
-		if (key) return key;
-		const fresh = freshOAuthCredential(current, value);
-		if (fresh) return fresh;
-	} else {
-		const value = parseStored(current);
-		const key = keyCredential(current, value);
-		if (key) return key;
-		const fresh = freshOAuthCredential(current, value);
-		if (fresh) return fresh;
-	}
+function reloadAfterConflict(): OpenCodeCredential {
+	const usable = reloadUsableCredential();
+	if (usable) return usable;
 	throw retryError("The OpenCode Console credential changed during refresh.");
 }

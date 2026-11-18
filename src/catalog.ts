@@ -5,14 +5,12 @@
  * authenticated catalog response into provider model rows.
  */
 
-import type { Effort } from "@oh-my-pi/pi-ai";
 import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
 import { getOpenCodeCredential } from "./auth.ts";
 import { createOpenCodeHeaders, getOpenCodeUserAgent } from "./identity.ts";
 
 const MODELS_URL = "https://opencode.ai/inference/v1/models";
 const CATALOG_TIMEOUT_MS = 10_000;
-const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -27,11 +25,6 @@ function finitePositive(value: unknown): number | null {
 function zeroPrice(value: unknown): boolean {
 	const record = asRecord(value);
 	return record?.price === 0;
-}
-
-function advertisedEfforts(reasoning: Record<string, unknown> | null): Effort[] {
-	const advertised = Array.isArray(reasoning?.effort) ? reasoning.effort : [];
-	return EFFORT_ORDER.filter((effort) => advertised.includes(effort)) as Effort[];
 }
 
 function toModel(row: Record<string, unknown>): ProviderModelConfig | null {
@@ -67,13 +60,11 @@ function toModel(row: Record<string, unknown>): ProviderModelConfig | null {
 		(value) => value === "image" || (typeof value === "string" && value.startsWith("image/")),
 	);
 	const reasoning = asRecord(capabilities?.reasoning);
-	const efforts = advertisedEfforts(reasoning);
 
 	return {
 		id,
 		name: typeof row.name === "string" && row.name.length > 0 ? row.name : id,
 		reasoning: reasoning?.supported === true,
-		...(efforts.length > 0 ? { thinking: { mode: "effort" as const, efforts } } : {}),
 		input: hasImage ? ["text", "image"] : ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow,

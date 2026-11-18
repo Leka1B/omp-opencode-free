@@ -9,7 +9,7 @@ import { getOpenCodeCredential, OpenCodeAuthError } from "../src/auth.ts";
 interface Row {
 	id: string;
 	value: string;
-	active?: number;
+	active?: number | null;
 	created?: number;
 }
 
@@ -42,7 +42,7 @@ function createDatabase(rows: Row[]): string {
 		"INSERT INTO credential (id, integration_id, value, active, time_created) VALUES (?, 'opencode', ?, ?, ?)",
 	);
 	rows.forEach((row, index) => {
-		insert.run(row.id, row.value, row.active ?? 1, row.created ?? index + 1);
+		insert.run(row.id, row.value, row.active === undefined ? 1 : row.active, row.created ?? index + 1);
 	});
 	db.close();
 	process.env.OPENCODE_DB = file;
@@ -220,6 +220,59 @@ test("a compare-and-swap loss reloads and returns the concurrent fresh credentia
 		accessToken: "access-concurrent",
 	});
 	assert.equal(readValue(file, "contended").access, "access-concurrent");
+});
+
+test("a lost refresh race returns the winner's credential instead of a dead login", async () => {
+	const file = createDatabase([{ id: "raced", value: credential({}) }]);
+	const winner = credential({
+		access: "access-winner",
+		refresh: "refresh-winner",
+		expires: Date.now() + 3_600_000,
+	});
+	stubFetch(() => {
+		const db = new DatabaseSync(file);
+		try {
+			db.prepare("UPDATE credential SET value = ? WHERE id = 'raced'").run(winner);
+		} finally {
+			db.close();
+		}
+		return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+	});
+
+	assert.deepEqual(await getOpenCodeCredential(), { id: "raced", accessToken: "access-winner" });
+});
+
+test("invalid_grant with an unchanged row is a login error", async () => {
+	createDatabase([{ id: "revoked", value: credential({ refresh: "secret-refresh-token" }) }]);
+	stubFetch(() => new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 }));
+	await assert.rejects(getOpenCodeCredential(), (error: Error) => {
+		assert.ok(error instanceof OpenCodeAuthError);
+		assert.match(error.message, /opencode auth login opencode/);
+		assert.doesNotMatch(error.message, /secret-refresh-token/);
+		return true;
+	});
+});
+
+test("a deactivated credential is a login error but a NULL active row still loads", async () => {
+	createDatabase([{ id: "logged-out", value: credential({ type: "key", key: "stale-key" }), active: 0 }]);
+	const calls = stubFetch(() => {
+		throw new Error("no request expected");
+	});
+	await assert.rejects(getOpenCodeCredential(), (error: Error) => {
+		assert.ok(error instanceof OpenCodeAuthError);
+		assert.match(error.message, /opencode auth login opencode/);
+		return true;
+	});
+	assert.equal(calls.length, 0);
+
+	createDatabase([{ id: "null-active", value: credential({ type: "key", key: "null-key" }), active: null }]);
+	assert.deepEqual(await getOpenCodeCredential(), { id: "null-active", accessToken: "null-key" });
+
+	createDatabase([
+		{ id: "logged-out-newer", value: credential({ type: "key", key: "stale-key" }), active: 0, created: 2 },
+		{ id: "null-active-older", value: credential({ type: "key", key: "null-key" }), active: null, created: 1 },
+	]);
+	assert.deepEqual(await getOpenCodeCredential(), { id: "null-active-older", accessToken: "null-key" });
 });
 
 test("auth failures name login; transport and server failures say retry without leaking secrets", async () => {

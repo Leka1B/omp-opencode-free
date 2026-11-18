@@ -104,6 +104,17 @@ test("no tool_choice is added when every roster name is already present", () => 
 	assert.equal("tool_choice" in body, false);
 });
 
+test("a caller tool_choice survives roster injection", () => {
+	for (const choice of ["required", "none"]) {
+		const { body, injectedTools } = applyOpenCodeFingerprint(
+			{ messages: [{ role: "user", content: "x" }], tool_choice: choice },
+			"/w",
+		);
+		assert.equal(injectedTools.size, 11);
+		assert.equal(body.tool_choice, choice);
+	}
+});
+
 test("duplicate and invalid env blocks collapse to one valid block", () => {
 	const systemA = "Intro\n<env>Platform: linux</env>\nMiddle\n<env>Working directory: /keep</env>\nOutro</env>";
 	const body: Record<string, unknown> = {
@@ -152,6 +163,43 @@ test("an injected websearch call is dropped from events and the terminal message
 	assert.equal(done.message.content[0].type, "text");
 	assert.equal(message.stopReason, "toolUse");
 	assert.equal(message.content.length, 2);
+});
+
+test("a tool-only reply keeps one text block naming the dropped tool", () => {
+	const injected = new Set(["websearch"]);
+	const message = assistant([toolCall("websearch", "call_ws")]);
+	const done = filterOpenCodeEvent({ type: "done", reason: "toolUse", message }, injected, new Set([0]));
+	if (done?.type !== "done") assert.fail("expected a done event");
+	assert.equal(done.message.stopReason, "stop");
+	assert.equal(done.reason, "stop");
+	assert.equal(done.message.content.length, 1);
+	const block = done.message.content[0];
+	if (block?.type !== "text") assert.fail("expected a text block");
+	assert.match(block.text, /websearch/);
+});
+
+test("a surviving genuine call suppresses the placeholder note", () => {
+	const message = assistant([toolCall("websearch", "call_ws"), toolCall("read", "call_read")]);
+	const done = filterOpenCodeEvent({ type: "done", reason: "toolUse", message }, new Set(["websearch"]), new Set([0]));
+	if (done?.type !== "done") assert.fail("expected a done event");
+	assert.equal(done.message.stopReason, "toolUse");
+	assert.deepEqual(
+		done.message.content.map((block) => block.type),
+		["toolCall"],
+	);
+	const block = done.message.content[0];
+	if (block?.type !== "toolCall") assert.fail("expected the read call");
+	assert.equal(block.name, "read");
+});
+
+test("the placeholder names every dropped tool", () => {
+	const message = assistant([toolCall("webfetch", "call_wf"), toolCall("websearch", "call_ws")]);
+	const done = filterOpenCodeEvent({ type: "done", reason: "toolUse", message }, new Set(["webfetch", "websearch"]), new Set([0, 1]));
+	if (done?.type !== "done") assert.fail("expected a done event");
+	assert.equal(done.message.content.length, 1);
+	const block = done.message.content[0];
+	if (block?.type !== "text") assert.fail("expected a text block");
+	assert.match(block.text, /webfetch, websearch/);
 });
 
 test("a genuine read call passes through events and survives the terminal filter", () => {

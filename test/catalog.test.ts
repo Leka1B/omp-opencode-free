@@ -95,7 +95,6 @@ test("maps free tool-bearing chat models and skips every other catalog row", () 
 	const vision = models[0]!;
 	assert.equal(vision.name, "Vision Free");
 	assert.equal(vision.reasoning, true);
-	assert.deepEqual(vision.thinking, { mode: "effort", efforts: ["minimal", "high"] });
 	assert.deepEqual(vision.input, ["text", "image"]);
 	assert.deepEqual(vision.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 	assert.equal(vision.contextWindow, 200_000);
