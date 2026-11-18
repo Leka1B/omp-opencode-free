@@ -1,0 +1,48 @@
+{
+  "name": "omp-opencode-free",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Use the free OpenCode models in Oh My Pi through your own OpenCode Console login.",
+  "type": "module",
+  "files": [
+    "extensions",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --import ./test/setup.mjs --test test/auth.test.ts test/catalog.test.ts test/identity.test.ts test/fingerprint.test.ts",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-ai": "18.22.2",
+    "@oh-my-pi/pi-coding-agent": "18.22.2",
+    "@types/node": "^22.13.9",
+    "typescript": "^5.9.2"
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "main": "extensions/index.ts",
+  "types": "src/index.ts",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "oh-my-pi",
+    "omp",
+    "opencode",
+    "free-models"
+  ],
+  "omp": {
+    "extensions": [
+      "./extensions"
+    ]
+  },
+  "pi": {
+    "extensions": [
+      "./extensions"
+    ]
+  }
+}

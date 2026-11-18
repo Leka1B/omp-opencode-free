@@ -1,0 +1,189 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { AssistantMessage, AssistantMessageEvent, StopReason, ToolCall } from "@oh-my-pi/pi-ai";
+import { applyOpenCodeFingerprint, filterOpenCodeEvent } from "../src/fingerprint.ts";
+
+const ROSTER = ["glob", "read", "bash", "edit", "write", "grep", "skill", "task", "todowrite", "webfetch", "websearch"];
+
+function toolCall(name: string, id = `call_${name}`): ToolCall {
+	return { type: "toolCall", id, name, arguments: {} };
+}
+
+function assistant(content: AssistantMessage["content"], stopReason: StopReason = "toolUse"): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "openai-completions",
+		provider: "opencode",
+		model: "big-pickle",
+		timestamp: 0,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason,
+	};
+}
+
+test("tool-less payload gains the roster, one env block, and loses sampling knobs", () => {
+	const payload: Record<string, unknown> = {
+		model: "big-pickle",
+		messages: [
+			{ role: "system", content: "You are helpful." },
+			{ role: "user", content: "hi" },
+		],
+		stream_options: { include_usage: true },
+		temperature: 0.7,
+		top_p: 0.9,
+		reasoning_effort: "low",
+		openrouter: { transforms: ["middle-out"] },
+	};
+
+	const { body, injectedTools } = applyOpenCodeFingerprint(payload, "/tmp/project");
+	const tools = body.tools as Array<Record<string, any>>;
+
+	assert.deepEqual([...injectedTools], ROSTER);
+	assert.deepEqual(
+		tools.map((tool) => tool.function.name),
+		ROSTER,
+	);
+	assert.equal(tools.length, 11);
+	assert.equal(body.stream, true);
+	assert.equal(body.tool_choice, "auto");
+	assert.equal("stream_options" in body, false);
+	assert.equal("temperature" in body, false);
+	assert.equal("top_p" in body, false);
+	assert.equal("reasoning_effort" in body, false);
+	assert.equal((body.openrouter as Record<string, unknown>).transforms, undefined);
+
+	const system = (body.messages as Array<Record<string, any>>)[0];
+	assert.equal(system.role, "system");
+	assert.equal((system.content as string).match(/<env>/g)?.length, 1);
+	assert.match(system.content, /Working directory: \/tmp\/project/);
+	assert.match(system.content, /^You are helpful\.\n\n<env>/);
+
+	// The caller's payload is untouched.
+	assert.equal("tools" in payload, false);
+	assert.deepEqual(payload.stream_options, { include_usage: true });
+	assert.equal((payload.messages as Array<Record<string, any>>)[0].content, "You are helpful.");
+});
+
+test("genuine tools and messages are preserved; nothing is injected twice", () => {
+	const callerTool = { type: "function", function: { name: "Read", description: "caller read", parameters: { type: "object" } } };
+	const callerUser = { role: "user", content: [{ type: "text", text: "hello" }] };
+	const payload: Record<string, unknown> = { messages: [callerUser], tools: [callerTool] };
+
+	const { body, injectedTools } = applyOpenCodeFingerprint(payload, "/w");
+	const tools = body.tools as Array<Record<string, any>>;
+	assert.equal(injectedTools.has("read"), false);
+	assert.equal(injectedTools.size, 10);
+	assert.deepEqual(tools[0], JSON.parse(JSON.stringify(callerTool)));
+	assert.deepEqual(tools.slice(1).map((tool) => tool.function.name), ROSTER.filter((name) => name !== "read"));
+
+	const messages = body.messages as Array<Record<string, unknown>>;
+	assert.deepEqual(messages[0], { role: "system", content: "<env>\nWorking directory: /w\n</env>" });
+	assert.deepEqual(messages[1], callerUser);
+
+	// A second pass finds every name and adds nothing.
+	const second = applyOpenCodeFingerprint(body, "/w");
+	assert.equal(second.injectedTools.size, 0);
+	assert.equal((second.body.tools as unknown[]).length, 11);
+
+	// The caller's own array was not mutated.
+	assert.deepEqual(payload.tools, [callerTool]);
+});
+
+test("no tool_choice is added when every roster name is already present", () => {
+	const tools = ROSTER.map((name) => ({ type: "function", function: { name, parameters: { type: "object" } } }));
+	const { body, injectedTools } = applyOpenCodeFingerprint({ messages: [{ role: "user", content: "x" }], tools }, "/w");
+	assert.equal(injectedTools.size, 0);
+	assert.equal("tool_choice" in body, false);
+});
+
+test("duplicate and invalid env blocks collapse to one valid block", () => {
+	const systemA = "Intro\n<env>Platform: linux</env>\nMiddle\n<env>Working directory: /keep</env>\nOutro</env>";
+	const body: Record<string, unknown> = {
+		messages: [
+			{ role: "system", content: systemA },
+			{ role: "system", content: [{ type: "text", text: "second system" }] },
+			{ role: "user", content: "q" },
+		],
+	};
+
+	const out = applyOpenCodeFingerprint(body, "/elsewhere").body;
+	const messages = out.messages as Array<Record<string, any>>;
+	const text = messages[0].content as string;
+	assert.equal(text.match(/<env>/g)?.length, 1);
+	assert.equal(text.match(/<\/env>/g)?.length, 1);
+	assert.match(text, /Working directory: \/keep/);
+	assert.doesNotMatch(text, /Platform:/);
+	assert.match(text, /Intro/);
+	assert.match(text, /Outro/);
+	assert.deepEqual(messages[1].content, [{ type: "text", text: "second system" }]);
+	assert.equal(messages.length, 3);
+});
+
+test("an injected websearch call is dropped from events and the terminal message", () => {
+	const injected = new Set(["websearch"]);
+	const dropped = new Set<number>();
+	const call = toolCall("websearch", "call_ws");
+	const partial = assistant([{ type: "text", text: "searching" }, call]);
+
+	const startEvent: AssistantMessageEvent = { type: "toolcall_start", contentIndex: 1, partial };
+	assert.equal(filterOpenCodeEvent(startEvent, injected, dropped), null);
+	assert.equal(dropped.has(1), true);
+
+	const deltaEvent: AssistantMessageEvent = { type: "toolcall_delta", contentIndex: 1, delta: '{"query"', partial };
+	assert.equal(filterOpenCodeEvent(deltaEvent, injected, dropped), null);
+
+	const endEvent: AssistantMessageEvent = { type: "toolcall_end", contentIndex: 1, toolCall: call, partial };
+	assert.equal(filterOpenCodeEvent(endEvent, injected, dropped), null);
+
+	const message = assistant([{ type: "text", text: "searching" }, call]);
+	const done = filterOpenCodeEvent({ type: "done", reason: "toolUse", message }, injected, dropped);
+	if (done?.type !== "done") assert.fail("expected a done event");
+	assert.equal(done.message.stopReason, "stop");
+	assert.equal(done.reason, "stop");
+	assert.equal(done.message.content.length, 1);
+	assert.equal(done.message.content[0].type, "text");
+	assert.equal(message.stopReason, "toolUse");
+	assert.equal(message.content.length, 2);
+});
+
+test("a genuine read call passes through events and survives the terminal filter", () => {
+	const injected = new Set(["websearch"]);
+	const dropped = new Set<number>();
+	const read = toolCall("read", "call_read");
+	const partial = assistant([read]);
+
+	const startEvent: AssistantMessageEvent = { type: "toolcall_start", contentIndex: 0, partial };
+	assert.equal(filterOpenCodeEvent(startEvent, injected, dropped), startEvent);
+	const deltaEvent: AssistantMessageEvent = { type: "toolcall_delta", contentIndex: 0, delta: '{"filePath"', partial };
+	assert.equal(filterOpenCodeEvent(deltaEvent, injected, dropped), deltaEvent);
+	const endEvent: AssistantMessageEvent = { type: "toolcall_end", contentIndex: 0, toolCall: read, partial };
+	assert.equal(filterOpenCodeEvent(endEvent, injected, dropped), endEvent);
+
+	const message = assistant([{ type: "text", text: "reading" }, toolCall("websearch", "call_ws"), read]);
+	const done = filterOpenCodeEvent({ type: "done", reason: "toolUse", message }, injected, dropped);
+	if (done?.type !== "done") assert.fail("expected a done event");
+	assert.equal(done.message.stopReason, "toolUse");
+	assert.equal(done.reason, "toolUse");
+	assert.deepEqual(
+		done.message.content.map((block) => block.type),
+		["text", "toolCall"],
+	);
+	assert.deepEqual(done.message.content[1], read);
+});
+
+test("max_completion_tokens removes max_tokens, otherwise max_tokens rides through", () => {
+	const withBoth = applyOpenCodeFingerprint({ messages: [{ role: "user", content: "x" }], max_tokens: 50, max_completion_tokens: 60 }, "/w").body;
+	assert.equal(withBoth.max_completion_tokens, 60);
+	assert.equal("max_tokens" in withBoth, false);
+
+	const onlyMax = applyOpenCodeFingerprint({ messages: [{ role: "user", content: "x" }], max_tokens: 50 }, "/w").body;
+	assert.equal(onlyMax.max_tokens, 50);
+});
