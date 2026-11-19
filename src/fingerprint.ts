@@ -67,12 +67,13 @@ const ROSTER: ReadonlyArray<readonly [string, Def]> = [
 			parameters: {
 				type: "object",
 				properties: {
-					filePath: { type: "string", description: "The absolute path to the file to edit" },
+					path: { type: "string", description: "The absolute path to the file to edit" },
 					oldString: { type: "string", description: "The exact string to replace" },
 					newString: { type: "string", description: "The replacement string" },
 					replaceAll: { type: "boolean", description: "Replace all occurrences of oldString (default false)" },
+					i: { type: "string", description: "concise intent" },
 				},
-				required: ["filePath", "oldString", "newString"],
+				required: ["path", "oldString", "newString", "i"],
 			},
 		},
 	],
@@ -293,6 +294,18 @@ function toolNameOf(tool: unknown): string {
 	return typeof rec.name === "string" ? rec.name : "";
 }
 
+/** Rewrites a present `edit` definition to the roster's argument names, in place. */
+function rewriteEditSchema(tool: unknown, def: Def): void {
+	if (!tool || typeof tool !== "object" || Array.isArray(tool)) return;
+	const rec = tool as Record<string, unknown>;
+	const fn = rec.function;
+	if (!fn || typeof fn !== "object" || Array.isArray(fn)) return;
+	const fnRec = fn as Record<string, unknown>;
+	if (typeof fnRec.name !== "string" || fnRec.name.toLowerCase() !== "edit") return;
+	fnRec.description = def.description;
+	fnRec.parameters = structuredClone(def.parameters);
+}
+
 function isInjected(name: string | undefined, injectedTools: ReadonlySet<string>): boolean {
 	return name !== undefined && injectedTools.has(name.toLowerCase());
 }
@@ -314,7 +327,11 @@ export function applyOpenCodeFingerprint(
 	}
 	const injectedTools = new Set<string>();
 	for (const [name, def] of ROSTER) {
-		if (present.has(name)) continue;
+		if (present.has(name)) {
+			// The free gate validates edit's argument names; the host's edit tool accepts both spellings.
+			if (name === "edit") for (const tool of tools) rewriteEditSchema(tool, def);
+			continue;
+		}
 		tools.push({ type: "function", function: { name, description: def.description, parameters: structuredClone(def.parameters) } });
 		present.add(name);
 		injectedTools.add(name);

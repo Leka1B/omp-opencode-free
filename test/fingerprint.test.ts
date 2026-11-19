@@ -104,6 +104,37 @@ test("no tool_choice is added when every roster name is already present", () => 
 	assert.equal("tool_choice" in body, false);
 });
 
+test("a present edit tool is rewritten to the CLI's argument names", () => {
+	const callerEdit = {
+		type: "function",
+		function: {
+			name: "edit",
+			description: "Edit a file.",
+			parameters: {
+				type: "object",
+				properties: {
+					i: { type: "string" },
+					path: { type: "string" },
+					old_string: { type: "string" },
+					new_string: { type: "string" },
+				},
+				required: ["path", "old_string", "new_string", "i"],
+			},
+		},
+	};
+	const tools = [callerEdit, ...ROSTER.filter((name) => name !== "edit").map((name) => ({ type: "function", function: { name, parameters: { type: "object" } } }))];
+
+	const { body, injectedTools } = applyOpenCodeFingerprint({ messages: [{ role: "user", content: "x" }], tools }, "/w");
+	const edit = (body.tools as Array<Record<string, any>>).find((tool) => tool.function.name === "edit");
+	assert.ok(edit);
+
+	assert.equal(injectedTools.size, 0);
+	assert.deepEqual(edit.function.parameters.required, ["path", "oldString", "newString", "i"]);
+	assert.deepEqual(Object.keys(edit.function.parameters.properties), ["path", "oldString", "newString", "replaceAll", "i"]);
+	// The caller's definition was not mutated.
+	assert.deepEqual(callerEdit.function.parameters.properties.path, { type: "string" });
+});
+
 test("a caller tool_choice survives roster injection", () => {
 	for (const choice of ["required", "none"]) {
 		const { body, injectedTools } = applyOpenCodeFingerprint(
