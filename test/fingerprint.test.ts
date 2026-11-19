@@ -129,6 +129,7 @@ test("a present edit tool is rewritten to the CLI's argument names", () => {
 	assert.ok(edit);
 
 	assert.equal(injectedTools.size, 0);
+	assert.equal(edit.function.description, "Edit a file.");
 	assert.deepEqual(edit.function.parameters.required, ["path", "oldString", "newString", "i"]);
 	assert.deepEqual(Object.keys(edit.function.parameters.properties), ["path", "oldString", "newString", "replaceAll", "i"]);
 	// The caller's definition was not mutated.

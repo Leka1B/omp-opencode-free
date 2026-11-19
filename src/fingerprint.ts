@@ -294,7 +294,7 @@ function toolNameOf(tool: unknown): string {
 	return typeof rec.name === "string" ? rec.name : "";
 }
 
-/** Rewrites a present `edit` definition to the roster's argument names, in place. */
+/** Rewrites a present `edit` definition's argument names, keeping the host's own guidance text. */
 function rewriteEditSchema(tool: unknown, def: Def): void {
 	if (!tool || typeof tool !== "object" || Array.isArray(tool)) return;
 	const rec = tool as Record<string, unknown>;
@@ -302,7 +302,6 @@ function rewriteEditSchema(tool: unknown, def: Def): void {
 	if (!fn || typeof fn !== "object" || Array.isArray(fn)) return;
 	const fnRec = fn as Record<string, unknown>;
 	if (typeof fnRec.name !== "string" || fnRec.name.toLowerCase() !== "edit") return;
-	fnRec.description = def.description;
 	fnRec.parameters = structuredClone(def.parameters);
 }
 
