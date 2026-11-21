@@ -27,6 +27,10 @@
   "main": "extensions/index.ts",
   "types": "src/index.ts",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Leka1B/omp-opencode-free.git"
+  },
   "keywords": [
     "pi-package",
     "pi-extension",

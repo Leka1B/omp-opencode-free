@@ -13,26 +13,22 @@ Not affiliated with OpenCode or Oh My Pi.
 
 ## Install
 
+Install straight from the repository:
+
 ```sh
-omp plugin install /absolute/path/to/omp-opencode-free
+omp plugin install github:Leka1B/omp-opencode-free
+```
+
+Update an installed copy from the repository's default branch:
+
+```sh
+omp plugin upgrade omp-opencode-free
 ```
 
 Start a new OMP session, then confirm discovery:
 
 ```sh
 omp models opencode
-```
-
-Or load it for one session without installing:
-
-```sh
-omp models opencode --no-extensions --extension ./extensions/index.ts
-```
-
-Project-local install:
-
-```sh
-omp plugin install --local /absolute/path/to/omp-opencode-free
 ```
 
 ## Use
