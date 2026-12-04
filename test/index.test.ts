@@ -27,7 +27,7 @@ function sandbox(): string {
 	return dir;
 }
 
-function createDatabase(key: string): void {
+function createDatabase(value: Record<string, unknown>): void {
 	const file = path.join(sandbox(), "opencode.db");
 	const db = new DatabaseSync(file);
 	db.exec(
@@ -35,7 +35,7 @@ function createDatabase(key: string): void {
 	);
 	db.prepare(
 		"INSERT INTO credential (id, integration_id, value, active, time_created) VALUES ('active', 'opencode', ?, 1, 1)",
-	).run(JSON.stringify({ type: "key", key }));
+	).run(JSON.stringify(value));
 	db.close();
 	process.env.OPENCODE_DB = file;
 }
@@ -110,7 +110,7 @@ async function collect(stream: AsyncIterable<AssistantMessageEvent>): Promise<As
 }
 
 test("bridges a chat request with OpenCode identity, caller headers, and chained payload rewrites", async () => {
-	createDatabase("test-key-not-real");
+	createDatabase({ type: "key", key: "test-key-not-real" });
 	const registryCalls = stubRegistryFetch();
 	const config = registeredConfig();
 
@@ -186,7 +186,7 @@ test("bridges a chat request with OpenCode identity, caller headers, and chained
 });
 
 test("a non-2xx reply surfaces as a terminal error event", async () => {
-	createDatabase("test-key-not-real");
+	createDatabase({ type: "key", key: "test-key-not-real" });
 	stubRegistryFetch();
 	const config = registeredConfig();
 	const stream = config.streamSimple!(model, context, {
@@ -203,7 +203,7 @@ test("a non-2xx reply surfaces as a terminal error event", async () => {
 });
 
 test("a transport failure surfaces as a terminal error event", async () => {
-	createDatabase("test-key-not-real");
+	createDatabase({ type: "key", key: "test-key-not-real" });
 	stubRegistryFetch();
 	const config = registeredConfig();
 	const stream = config.streamSimple!(model, context, {
@@ -227,4 +227,59 @@ test("a missing credential fails the stream with an Error", async () => {
 	const config = registeredConfig();
 	const stream = config.streamSimple!(model, context, {});
 	await assert.rejects(collect(stream), /opencode auth login opencode/);
+});
+
+test("login reuses an existing OpenCode OAuth row and never opens the device flow", async () => {
+	createDatabase({
+		type: "oauth",
+		access: "old-access",
+		refresh: "old-refresh",
+		expires: Date.now() - 60_000,
+		metadata: { email: "user@example.test", accountID: "acct", orgName: "Team" },
+	});
+	let tokenRequests = 0;
+	globalThis.fetch = (async (input: string | URL | Request) => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		assert.equal(url, "https://opencode.ai/console/auth/device/token");
+		tokenRequests++;
+		return new Response(JSON.stringify({ access_token: "new", refresh_token: "rot", expires_in: 900 }), {
+			status: 200,
+		});
+	}) as typeof fetch;
+
+	const onAuth = () => {
+		throw new Error("device flow must not start");
+	};
+	const config = registeredConfig();
+	assert.equal(config.oauth!.name, "opencode-free");
+	const credentials = await config.oauth!.login({ onAuth, onPrompt: async () => "" });
+	assert.equal(tokenRequests, 1);
+	assert.ok(credentials && typeof credentials === "object");
+	assert.equal(credentials.access, "new");
+	assert.equal(credentials.refresh, "rot");
+	assert.equal(credentials.email, "user@example.test");
+	assert.equal(credentials.accountId, "acct");
+	assert.equal(credentials.orgName, "Team");
+	assert.ok(credentials.expires > Date.now());
+});
+
+test("a supplied OAuth token streams without touching the credential database", async () => {
+	stubRegistryFetch();
+	process.env.OPENCODE_DB = path.join(sandbox(), "missing.db");
+	const config = registeredConfig();
+	let request: { url: string; init?: RequestInit } | undefined;
+	const stream = config.streamSimple!(model, context, {
+		apiKey: "direct-token",
+		fetch: async (input, init) => {
+			request = { url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url, init };
+			return sseResponse([chunk({ content: "hi" }, "stop")]);
+		},
+	});
+
+	const events = await collect(stream);
+	assert.equal(events.at(-1)?.type, "done");
+	assert.ok(request);
+	const headers = new Headers(request.init?.headers);
+	assert.equal(headers.get("authorization"), "Bearer direct-token");
+	assert.equal(JSON.parse(String(request.init?.body)).stream, true);
 });

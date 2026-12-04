@@ -16,7 +16,14 @@ import {
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ProviderConfig } from "@oh-my-pi/pi-coding-agent";
-import { getOpenCodeCredential } from "./auth.ts";
+import {
+	accessTokenFromProviderKey,
+	getOpenCodeCredential,
+	loginWithDeviceFlow,
+	PROVIDER_PLACEHOLDER_KEY,
+	readExistingOAuthCredential,
+	refreshOAuthCredential,
+} from "./auth.ts";
 import { fetchOpenCodeModels } from "./catalog.ts";
 import { applyOpenCodeFingerprint, filterOpenCodeEvent } from "./fingerprint.ts";
 import { createOpenCodeHeaders, getOpenCodeUserAgent } from "./identity.ts";
@@ -34,7 +41,11 @@ function streamSimple(
 
 	void (async () => {
 		try {
-			const [credential, userAgent] = await Promise.all([getOpenCodeCredential(), getOpenCodeUserAgent()]);
+			const direct = accessTokenFromProviderKey(options?.apiKey);
+			const [accessToken, userAgent] = await Promise.all([
+				direct ?? getOpenCodeCredential().then((credential) => credential.accessToken),
+				getOpenCodeUserAgent(),
+			]);
 			const cwd = options?.cwd ?? process.cwd();
 			let injectedTools: ReadonlySet<string> = new Set();
 			const droppedIndexes = new Set<number>();
@@ -44,10 +55,10 @@ function streamSimple(
 				context,
 				{
 					...options,
-					apiKey: credential.accessToken,
+					apiKey: accessToken,
 					headers: {
 						...options?.headers,
-						...createOpenCodeHeaders(credential.accessToken, userAgent, cwd, options?.sessionId),
+						...createOpenCodeHeaders(accessToken, userAgent, cwd, options?.sessionId),
 					},
 					onPayload: async (payload, payloadModel, signal) => {
 						const forwarded = (await options?.onPayload?.(payload, payloadModel, signal)) ?? payload;
@@ -81,8 +92,13 @@ export default function opencodeConsole(pi: ExtensionAPI): void {
 	const config: ProviderConfig = {
 		baseUrl: BASE_URL,
 		api: API_ID,
-		apiKey: "external-opencode-console",
-		fetchDynamicModels: () => fetchOpenCodeModels(),
+		apiKey: PROVIDER_PLACEHOLDER_KEY,
+		oauth: {
+			name: "opencode-free",
+			login: async (callbacks) => (await readExistingOAuthCredential(callbacks.fetch)) ?? loginWithDeviceFlow(callbacks),
+			refreshToken: refreshOAuthCredential,
+		},
+		fetchDynamicModels: (apiKey) => fetchOpenCodeModels(apiKey),
 		streamSimple,
 	};
 	pi.registerProvider(PROVIDER_ID, config);

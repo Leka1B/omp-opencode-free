@@ -158,3 +158,17 @@ test("surfaces catalog HTTP and JSON failures without leaking the access token",
 	}) as typeof fetch;
 	assert.deepEqual(await fetchOpenCodeModels(), []);
 });
+
+test("uses a supplied token instead of the credential database", async () => {
+	process.env.OPENCODE_DB = path.join(os.tmpdir(), "omp-catalog-absent", "opencode.db");
+	const stub = stubCatalog({ data: [catalogRow("direct")] });
+	const models = await fetchOpenCodeModels("direct-token");
+	assert.deepEqual(
+		models.map((model) => model.id),
+		["direct"],
+	);
+	assert.equal(
+		stub.headers.get("https://opencode.ai/inference/v1/models")!.get("authorization"),
+		"Bearer direct-token",
+	);
+});

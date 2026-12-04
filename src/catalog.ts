@@ -6,7 +6,7 @@
  */
 
 import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
-import { getOpenCodeCredential } from "./auth.ts";
+import { accessTokenFromProviderKey, getOpenCodeCredential } from "./auth.ts";
 import { createOpenCodeHeaders, getOpenCodeUserAgent } from "./identity.ts";
 
 const MODELS_URL = "https://opencode.ai/inference/v1/models";
@@ -87,8 +87,12 @@ export function parseOpenCodeModels(body: unknown): ProviderModelConfig[] {
 	return models;
 }
 
-export async function fetchOpenCodeModels(): Promise<ProviderModelConfig[]> {
-	const [credential, userAgent] = await Promise.all([getOpenCodeCredential(), getOpenCodeUserAgent()]);
+export async function fetchOpenCodeModels(apiKey?: string): Promise<ProviderModelConfig[]> {
+	const token = accessTokenFromProviderKey(apiKey);
+	const [credential, userAgent] = await Promise.all([
+		token ? { accessToken: token } : getOpenCodeCredential(),
+		getOpenCodeUserAgent(),
+	]);
 	const response = await fetch(MODELS_URL, {
 		headers: {
 			Accept: "application/json",

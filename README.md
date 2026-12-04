@@ -8,7 +8,7 @@ Not affiliated with OpenCode or Oh My Pi.
 
 - Oh My Pi 18.22.2 (the extension uses its public provider and streaming APIs).
 - For the standalone tests: Node.js >= 22.19 (`node:sqlite`) and `npm install`.
-- An existing OpenCode Console login: `opencode auth login opencode`.
+- An OpenCode Console login: run `/login` and pick **opencode-free**, or reuse an existing `opencode auth login opencode` credential.
 - Your account's current free-model entitlement. This extension does not grant free quota, bypass billing, or work without a logged-in OpenCode credential.
 
 ## Install
@@ -33,11 +33,7 @@ omp models opencode
 
 ## Use
 
-Pick a model from `omp models opencode`, for example:
-
-```sh
-omp --model opencode/hy4-flash-free
-```
+Pick a model from `omp models opencode`, or via '/models' inside the chat.
 
 The list is fetched live from `https://opencode.ai/inference/v1/models` and cached by OMP for 24 hours. Models disappear when the catalog marks them paid, deprecated, or no longer tool-capable; there is no hard-coded fallback list.
 

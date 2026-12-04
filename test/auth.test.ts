@@ -4,7 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, test } from "node:test";
-import { getOpenCodeCredential, OpenCodeAuthError } from "../src/auth.ts";
+import {
+	getOpenCodeCredential,
+	loginWithDeviceFlow,
+	OpenCodeAuthError,
+	readExistingOAuthCredential,
+	refreshOAuthCredential,
+} from "../src/auth.ts";
 
 interface Row {
 	id: string;
@@ -59,13 +65,21 @@ function credential(overrides: Record<string, unknown>): string {
 	});
 }
 
-function stubFetch(handler: (url: string, init: RequestInit | undefined) => Response | Promise<Response>): string[] {
+function fakeFetch(
+	handler: (url: string, init: RequestInit | undefined) => Response | Promise<Response>,
+): { calls: string[]; fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response> } {
 	const calls: string[] = [];
-	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+	const fetchImpl = async (input: string | URL | Request, init?: RequestInit) => {
 		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 		calls.push(url);
 		return handler(url, init);
-	}) as typeof fetch;
+	};
+	return { calls, fetch: fetchImpl };
+}
+
+function stubFetch(handler: (url: string, init: RequestInit | undefined) => Response | Promise<Response>): string[] {
+	const { calls, fetch: fetchImpl } = fakeFetch(handler);
+	globalThis.fetch = fetchImpl as typeof fetch;
 	return calls;
 }
 
@@ -318,4 +332,320 @@ test("relative OPENCODE_DB resolves under the OpenCode data directory", async ()
 	).run(credential({ type: "key", key: "relative-key" }));
 	db.close();
 	assert.deepEqual(await getOpenCodeCredential(), { id: "relative", accessToken: "relative-key" });
+});
+
+test("reuses a stored API key at login without contacting the Console", async () => {
+	createDatabase([{ id: "key-row", value: credential({ type: "key", key: "stored-key" }) }]);
+	const calls = stubFetch(() => {
+		throw new Error("no request expected");
+	});
+	assert.equal(await readExistingOAuthCredential(), "stored-key");
+	assert.equal(calls.length, 0);
+});
+
+test("refreshes an expired stored OAuth row at login without starting a device flow", async () => {
+	createDatabase([{ id: "oauth-row", value: credential({ refresh: "old", expires: Date.now() - 1 }) }]);
+	const calls = stubFetch(
+		() =>
+			new Response(JSON.stringify({ access_token: "new", refresh_token: "rot", expires_in: 900 }), {
+				status: 200,
+			}),
+	);
+	const before = Date.now();
+	const result = await readExistingOAuthCredential();
+	assert.ok(result && typeof result === "object");
+	assert.equal(result.access, "new");
+	assert.equal(result.refresh, "rot");
+	assert.ok(result.expires >= before + 900_000 && result.expires <= Date.now() + 900_000);
+	assert.deepEqual(
+		calls.filter((url) => url.endsWith("/auth/device/token")),
+		["https://opencode.ai/console/auth/device/token"],
+	);
+	assert.equal(
+		calls.some((url) => url.endsWith("/auth/device/code")),
+		false,
+	);
+});
+
+test("login refresh uses the host fetch and stored custom server, persists rotation once, and shares one flight", async () => {
+	const file = createDatabase([
+		{
+			id: "login-custom",
+			value: credential({ metadata: { server: "https://console.example.test/", email: "dev@example.test" } }),
+		},
+	]);
+	const globalCalls = stubFetch(() => {
+		throw new Error("global fetch must not be used");
+	});
+	const gate = Promise.withResolvers<void>();
+	const host = fakeFetch(async () => {
+		await gate.promise;
+		return new Response(
+			JSON.stringify({ access_token: "access-new", refresh_token: "refresh-new", expires_in: 900 }),
+			{ status: 200 },
+		);
+	});
+	const first = readExistingOAuthCredential(host.fetch);
+	const second = readExistingOAuthCredential(host.fetch);
+	gate.resolve();
+	const [a, b] = await Promise.all([first, second]);
+	assert.equal(host.calls.length, 1);
+	assert.equal(host.calls[0], "https://console.example.test/auth/device/token");
+	assert.equal(globalCalls.length, 0);
+	assert.deepEqual(a, b);
+	assert.ok(a && typeof a === "object");
+	assert.equal(a.access, "access-new");
+	assert.equal(a.refresh, "refresh-new");
+	assert.equal(a.email, "dev@example.test");
+	assert.equal(a.enterpriseUrl, "https://console.example.test");
+	assert.equal(readValue(file, "login-custom").refresh, "refresh-new");
+
+	const ompCalls = stubFetch(
+		() =>
+			new Response(
+				JSON.stringify({ access_token: "access-omp", refresh_token: "refresh-omp", expires_in: 900 }),
+				{ status: 200 },
+			),
+	);
+	await refreshOAuthCredential(a);
+	assert.deepEqual(ompCalls, ["https://console.example.test/auth/device/token"]);
+});
+
+test("an expired OAuth row without a refresh token starts the device flow", async () => {
+	createDatabase([{ id: "no-refresh", value: credential({ refresh: undefined, expires: Date.now() - 1 }) }]);
+	const calls = stubFetch(() => {
+		throw new Error("no request expected");
+	});
+	assert.equal(await readExistingOAuthCredential(), null);
+	assert.equal(calls.length, 0);
+});
+
+test("a transient refresh failure at login falls back to the device flow", async () => {
+	for (const fail of [
+		() => new Response("nope", { status: 503 }),
+		() => {
+			throw new TypeError("network down");
+		},
+	]) {
+		createDatabase([{ id: "transient", value: credential({ refresh: "old", expires: Date.now() - 1 }) }]);
+		const calls = stubFetch(fail);
+		assert.equal(await readExistingOAuthCredential(), null);
+		assert.deepEqual(calls, ["https://opencode.ai/console/auth/device/token"]);
+	}
+});
+
+test("runs the device flow end to end and honours pending, slow_down, and success", async () => {
+	process.env.OPENCODE_DB = path.join(sandbox(), "missing.db");
+	const codeUrl = "https://opencode.ai/console/auth/device/code";
+	const tokenUrl = "https://opencode.ai/console/auth/device/token";
+	const verification = "https://opencode.ai/auth/device?user_code=AB-12";
+	let tokenCalls = 0;
+	const calls = stubFetch((url) => {
+		if (url === "https://registry.npmjs.org/opencode-ai/latest") {
+			return new Response(JSON.stringify({ version: "1.19.6" }), { status: 200 });
+		}
+		if (url === codeUrl) {
+			return new Response(
+				JSON.stringify({
+					device_code: "dev",
+					user_code: "AB-12",
+					verification_uri_complete: verification,
+					expires_in: 30,
+					interval: 0.001,
+				}),
+				{ status: 200 },
+			);
+		}
+		if (url === tokenUrl) {
+			tokenCalls++;
+			if (tokenCalls === 1) return new Response(JSON.stringify({ error: "authorization_pending" }), { status: 400 });
+			if (tokenCalls === 2) return new Response(JSON.stringify({ error: "slow_down" }), { status: 400 });
+			return new Response(
+				JSON.stringify({ access_token: "access", refresh_token: "refresh", expires_in: 900 }),
+				{ status: 200 },
+			);
+		}
+		throw new Error(`unexpected request: ${url}`);
+	});
+
+	const auths: Array<{ url: string; instructions?: string }> = [];
+	const before = Date.now();
+	const result = await loginWithDeviceFlow({
+		onAuth: (info) => auths.push(info),
+		onPrompt: async () => "",
+	});
+	assert.deepEqual(auths, [{ url: verification, instructions: "Enter code: AB-12" }]);
+	assert.equal(tokenCalls, 3);
+	assert.equal(result.access, "access");
+	assert.equal(result.refresh, "refresh");
+	assert.ok(result.expires >= before + 900_000 - 5_000 && result.expires <= Date.now() + 900_000 + 5_000);
+	assert.equal(
+		calls.filter((url) => url === tokenUrl).length,
+		3,
+	);
+});
+
+test("the device flow requests the Console through the host-provided fetch", async () => {
+	process.env.OPENCODE_DB = path.join(sandbox(), "missing.db");
+	const codeUrl = "https://opencode.ai/console/auth/device/code";
+	const tokenUrl = "https://opencode.ai/console/auth/device/token";
+	const verification = "https://opencode.ai/auth/device?user_code=AB-12";
+	const host = fakeFetch((url) => {
+		if (url === codeUrl) {
+			return new Response(
+				JSON.stringify({
+					device_code: "dev",
+					user_code: "AB-12",
+					verification_uri_complete: verification,
+					expires_in: 30,
+					interval: 0.001,
+				}),
+				{ status: 200 },
+			);
+		}
+		if (url === tokenUrl) {
+			return new Response(
+				JSON.stringify({ access_token: "host-access", refresh_token: "host-refresh", expires_in: 900 }),
+				{ status: 200 },
+			);
+		}
+		throw new Error(`unexpected host request: ${url}`);
+	});
+	const globalCalls = stubFetch(() => {
+		throw new Error("global fetch must not be used");
+	});
+
+	const auths: Array<{ url: string; instructions?: string }> = [];
+	const result = await loginWithDeviceFlow({
+		onAuth: (info) => auths.push(info),
+		onPrompt: async () => "",
+		fetch: host.fetch,
+	});
+	assert.deepEqual(auths, [{ url: verification, instructions: "Enter code: AB-12" }]);
+	assert.deepEqual(host.calls, [codeUrl, tokenUrl]);
+	assert.equal(globalCalls.some((url) => url === codeUrl || url === tokenUrl), false);
+	assert.equal(result.access, "host-access");
+	assert.equal(result.refresh, "host-refresh");
+});
+
+test("the device flow uses the stored custom server when the refresh token is gone", async () => {
+	createDatabase([
+		{
+			id: "custom-device",
+			value: credential({
+				refresh: undefined,
+				expires: Date.now() - 1,
+				metadata: { server: "https://console.example.test/" },
+			}),
+		},
+	]);
+	const codeUrl = "https://console.example.test/auth/device/code";
+	const tokenUrl = "https://console.example.test/auth/device/token";
+	const host = fakeFetch((url) => {
+		if (url === codeUrl) {
+			return new Response(
+				JSON.stringify({
+					device_code: "dev",
+					user_code: "AB-12",
+					verification_uri_complete: "https://console.example.test/auth/device?user_code=AB-12",
+					expires_in: 30,
+					interval: 0.001,
+				}),
+				{ status: 200 },
+			);
+		}
+		if (url === tokenUrl) {
+			return new Response(
+				JSON.stringify({ access_token: "custom-access", refresh_token: "custom-refresh", expires_in: 900 }),
+				{ status: 200 },
+			);
+		}
+		throw new Error(`unexpected host request: ${url}`);
+	});
+	stubFetch(() => {
+		throw new Error("global fetch must not be used");
+	});
+
+	const result = await loginWithDeviceFlow({
+		onAuth: () => {},
+		onPrompt: async () => "",
+		fetch: host.fetch,
+	});
+	assert.deepEqual(host.calls, [codeUrl, tokenUrl]);
+	assert.equal(result.access, "custom-access");
+	assert.equal(result.enterpriseUrl, "https://console.example.test");
+});
+
+test("a non-positive device interval falls back instead of spinning", async () => {
+	process.env.OPENCODE_DB = path.join(sandbox(), "missing.db");
+	const codeUrl = "https://opencode.ai/console/auth/device/code";
+	const tokenUrl = "https://opencode.ai/console/auth/device/token";
+	const verification = "https://opencode.ai/auth/device?user_code=AB-12";
+	let tokenCalls = 0;
+	const host = fakeFetch((url) => {
+		if (url === codeUrl) {
+			return new Response(
+				JSON.stringify({
+					device_code: "dev",
+					user_code: "AB-12",
+					verification_uri_complete: verification,
+					expires_in: 30,
+					interval: 0,
+				}),
+				{ status: 200 },
+			);
+		}
+		if (url === tokenUrl) {
+			tokenCalls++;
+			return new Response(
+				JSON.stringify({ access_token: "access", refresh_token: "refresh", expires_in: 900 }),
+				{ status: 200 },
+			);
+		}
+		throw new Error(`unexpected host request: ${url}`);
+	});
+	stubFetch(() => {
+		throw new Error("global fetch must not be used");
+	});
+
+	const auths: Array<{ url: string; instructions?: string }> = [];
+	const controller = new AbortController();
+	const login = loginWithDeviceFlow({
+		onAuth: (info) => auths.push(info),
+		onPrompt: async () => "",
+		fetch: host.fetch,
+		signal: controller.signal,
+	});
+	// Real 25 ms is intentional: a reverted 1 ms poll fires token requests here.
+	const tick = Promise.withResolvers<void>();
+	setTimeout(tick.resolve, 25);
+	await tick.promise;
+	assert.deepEqual(auths, [{ url: verification, instructions: "Enter code: AB-12" }]);
+	assert.equal(tokenCalls, 0);
+	controller.abort();
+	await assert.rejects(login, /cancelled/);
+});
+
+test("refreshOAuthCredential is a pure exchange: no database, no device-code request", async () => {
+	const missing = path.join(sandbox(), "missing.db");
+	process.env.OPENCODE_DB = missing;
+	const calls = stubFetch(
+		() => new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 }),
+	);
+	await assert.rejects(
+		refreshOAuthCredential({ access: "old", refresh: "dead", expires: 0 }),
+		(error: Error) => {
+			assert.ok(error instanceof OpenCodeAuthError);
+			assert.match(error.message, /opencode auth login opencode/);
+			assert.doesNotMatch(error.message, /dead/);
+			return true;
+		},
+	);
+	assert.deepEqual(calls, ["https://opencode.ai/console/auth/device/token"]);
+	assert.equal(fs.existsSync(missing), false);
+
+	stubFetch(() => {
+		throw new TypeError("network down");
+	});
+	await assert.rejects(refreshOAuthCredential({ access: "old", refresh: "dead", expires: 0 }), /Retry/);
 });
