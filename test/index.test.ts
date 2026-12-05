@@ -263,6 +263,56 @@ test("login reuses an existing OpenCode OAuth row and never opens the device flo
 	assert.ok(credentials.expires > Date.now());
 });
 
+test("registers no provider-wide base URL, so each live row keeps its own", async () => {
+	createDatabase({ type: "key", key: "test-key-not-real" });
+	globalThis.fetch = (async (input: string | URL | Request) => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		if (url.startsWith("https://registry.npmjs.org/")) {
+			return new Response(JSON.stringify({ version: "1.19.6" }), { status: 200 });
+		}
+		return new Response(
+			JSON.stringify({
+				data: [
+					{
+						id: "chat-free",
+						name: "Chat Free",
+						status: "active",
+						cost: { text: { input: { price: 0 }, output: { price: 0 } } },
+						capabilities: { tools: { supported: true }, reasoning: { supported: false } },
+						modalities: { input: ["text"], output: ["text"] },
+						limit: { context: 200_000, output: 32_000 },
+						api: { "chat-completions": { base_url: "https://opencode.ai/inference/v1" } },
+					},
+					{
+						id: "judge-free",
+						name: "Judge Free",
+						status: "active",
+						cost: { text: { input: { price: 0 }, output: { price: 0 } } },
+						capabilities: { tools: { supported: false }, reasoning: { supported: false } },
+						modalities: { input: ["text"], output: ["decision"] },
+						limit: { context: 64_000 },
+						api: { systemone: { base_url: "https://opencode.ai/inference/systemone/v1" } },
+					},
+				],
+			}),
+			{ status: 200 },
+		);
+	}) as typeof fetch;
+
+	const config = registeredConfig();
+	assert.equal(config.baseUrl, undefined);
+	const fetchModels = config.fetchDynamicModels;
+	assert.ok(fetchModels);
+	const models = await fetchModels("test-key-not-real");
+	assert.deepEqual(
+		models.map((model) => [model.id, "baseUrl" in model ? model.baseUrl : undefined]),
+		[
+			["chat-free", "https://opencode.ai/inference/v1"],
+			["judge-free", "https://opencode.ai/inference"],
+		],
+	);
+});
+
 test("a supplied OAuth token streams without touching the credential database", async () => {
 	stubRegistryFetch();
 	process.env.OPENCODE_DB = path.join(sandbox(), "missing.db");

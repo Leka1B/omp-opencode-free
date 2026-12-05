@@ -50,6 +50,26 @@ function catalogRow(id: string, overrides: Record<string, unknown> = {}): Record
 	};
 }
 
+function judgeRow(id: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+	return catalogRow(id, {
+		type: "decision",
+		capabilities: {
+			tools: { supported: false },
+			reasoning: { supported: false },
+			structured_output: true,
+		},
+		modalities: { input: ["text", "image/png", "image/jpeg"], output: ["decision"] },
+		limit: { context: 64_000 },
+		api: {
+			systemone: {
+				base_url: "https://opencode.ai/inference/systemone/v1",
+				sdk: { aisdk: "@ai-sdk/typesafe-ai", opencodeai: "@opencode/ai/providers/opencode/decisions" },
+			},
+		},
+		...overrides,
+	});
+}
+
 function stubCatalog(body: unknown): { urls: string[]; headers: Map<string, Headers> } {
 	const urls: string[] = [];
 	const headers = new Map<string, Headers>();
@@ -100,6 +120,54 @@ test("maps free tool-bearing chat models and skips every other catalog row", () 
 	assert.equal(vision.contextWindow, 200_000);
 	assert.equal(vision.maxTokens, 32_000);
 	assert.equal(models[1]!.name, "url-model");
+	const urlModel = models[1]!;
+	assert.equal("baseUrl" in vision ? vision.baseUrl : undefined, "https://opencode.ai/inference/v1");
+	assert.equal("baseUrl" in urlModel ? urlModel.baseUrl : undefined, "https://example.test/v1");
+});
+
+test("maps free System One decision models as native judges", () => {
+	const models = parseOpenCodeModels({
+		data: [
+			judgeRow("jev-1.13-free", { name: "Jev 1.13 Free" }),
+			judgeRow("paid-judge", {
+				cost: { text: { input: { price: 1 }, output: { price: 0 } } },
+			}),
+			judgeRow("deprecated-judge", { status: "deprecated" }),
+			judgeRow("chat-endpoint-judge", {
+				api: { systemone: { base_url: "https://opencode.ai/inference/v1" } },
+			}),
+		],
+	});
+
+	assert.deepEqual(
+		models.map((model) => model.id),
+		["jev-1.13-free"],
+	);
+	const judge = models[0]!;
+	assert.equal(judge.name, "Jev 1.13 Free");
+	assert.equal(judge.api, "typesafe");
+	assert.equal("baseUrl" in judge ? judge.baseUrl : undefined, "https://opencode.ai/inference");
+	assert.deepEqual(judge.input, ["text", "image"]);
+	assert.deepEqual(judge.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+	assert.equal(judge.contextWindow, 64_000);
+	assert.equal(judge.maxTokens, 64_000);
+});
+
+test("gives every catalog row its own base URL", () => {
+	const models = parseOpenCodeModels({
+		data: [
+			catalogRow("slashed-chat", {
+				api: { "chat-completions": { base_url: "https://opencode.ai/inference/v1/" } },
+			}),
+			judgeRow("slashed-judge", {
+				api: { systemone: { base_url: "https://opencode.ai/inference/systemone/v1/" } },
+			}),
+		],
+	});
+	assert.deepEqual(
+		models.map((model) => ("baseUrl" in model ? model.baseUrl : undefined)),
+		["https://opencode.ai/inference/v1", "https://opencode.ai/inference"],
+	);
 });
 
 test("rejects a response without a data array", () => {

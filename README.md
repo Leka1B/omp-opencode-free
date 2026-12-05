@@ -1,6 +1,6 @@
 # omp-opencode-free
 
-Use OpenCode's free models in [Oh My Pi](https://omp.sh) with your own OpenCode Console login. The extension registers an `opencode` provider, reads the active credential from OpenCode's local database, lists the models the catalog currently marks free and tool-capable, and sends requests with the OpenCode CLI's identity and chat-completions shape.
+Use OpenCode's free models in [Oh My Pi](https://omp.sh) with your own OpenCode Console login. The extension registers an `opencode` provider, reads the active credential from OpenCode's local database, lists the free chat models the catalog marks tool-capable, and sends requests with the OpenCode CLI's identity and chat-completions shape. Free System One decision models (`jev-*`) are registered as native judges.
 
 Not affiliated with OpenCode or Oh My Pi.
 
@@ -28,16 +28,21 @@ omp plugin upgrade omp-opencode-free
 Start a new OMP session, then confirm discovery:
 
 ```sh
-omp models opencode
+omp models opencode          # free chat models
+omp models opencode --kind judge   # free judges such as jev-1.13-free
 ```
 
 ## Use
 
 Pick a model from `omp models opencode`, or via '/models' inside the chat.
 
-The list is fetched live from `https://opencode.ai/inference/v1/models` and cached by OMP for 24 hours. Models disappear when the catalog marks them paid, deprecated, or no longer tool-capable; there is no hard-coded fallback list.
+The list is fetched live from `https://opencode.ai/inference/v1/models` and cached by OMP for 24 hours. Chat models disappear when the catalog marks them paid, deprecated, or no longer tool-capable; there is no hard-coded fallback list.
+
+OMP posts System One judgments to `<root>/v1/systemone`; the extension derives `<root>` from the catalog's `<root>/systemone/v1` endpoint and reuses the provider's OpenCode login.
 
 ## What it sends
+
+Chat requests send:
 
 - `Authorization`, `User-Agent: opencode/<version>`, `x-opencode-client`, `x-opencode-project`, `x-opencode-request`, and a stable `x-opencode-session`.
 - OpenCode-compatible `ses_`/`msg_` IDs and the 11-tool chat-completions roster.
@@ -45,6 +50,8 @@ The list is fetched live from `https://opencode.ai/inference/v1/models` and cach
 - No `stream_options`, `temperature`, `top_p`, or `reasoning_effort` on tool-bearing requests.
 
 Injected tools are internal fingerprinting aids and are removed from the model's visible tool calls.
+
+Judge requests reuse the provider's `Authorization` token, without the chat fingerprint or tool roster.
 
 ## Credentials
 
@@ -59,8 +66,8 @@ Expired OAuth tokens are refreshed five minutes before expiry, shared across con
 ## Limitations
 
 - Free-tier rate limits and model availability are controlled by OpenCode and can change without notice.
-- Only OpenAI-compatible chat completions are supported.
-- The extension depends on OpenCode's current credential schema, headers, and payload contract; upstream changes can break it until updated.
+- Chat uses OpenAI-compatible chat completions; judges use the TypeSafe System One wire.
+- The extension depends on OpenCode's current credential schema, headers, payload contract, and judge route; upstream changes can break it until updated.
 
 ## Development
 
@@ -71,4 +78,4 @@ npm test
 npm run smoke
 ```
 
-`npm run smoke` loads the extension explicitly and prints the live `opencode` model list. It talks to the real OpenCode catalog and requires a logged-in credential.
+`npm run smoke` loads the extension explicitly and prints the live `opencode` chat and judge model list. It talks to the real OpenCode catalog and requires a logged-in credential.

@@ -13,7 +13,7 @@ const env = {
 };
 const result = spawnSync(
 	"omp",
-	["models", "opencode", "--json", "--no-extensions", "--extension", "./extensions/index.ts"],
+	["models", "opencode", "--json", "--kind", "all", "--no-extensions", "--extension", "./extensions/index.ts"],
 	{ stdio: "inherit", env },
 );
 if (result.error) throw result.error;

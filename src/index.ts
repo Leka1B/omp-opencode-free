@@ -30,7 +30,6 @@ import { createOpenCodeHeaders, getOpenCodeUserAgent } from "./identity.ts";
 
 const API_ID = "opencode-console-chat";
 const PROVIDER_ID = "opencode";
-const BASE_URL = "https://opencode.ai/inference/v1";
 
 function streamSimple(
 	model: Model<Api>,
@@ -90,7 +89,6 @@ function streamSimple(
 
 export default function opencodeConsole(pi: ExtensionAPI): void {
 	const config: ProviderConfig = {
-		baseUrl: BASE_URL,
 		api: API_ID,
 		apiKey: PROVIDER_PLACEHOLDER_KEY,
 		oauth: {

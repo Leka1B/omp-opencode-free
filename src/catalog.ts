@@ -11,6 +11,13 @@ import { createOpenCodeHeaders, getOpenCodeUserAgent } from "./identity.ts";
 
 const MODELS_URL = "https://opencode.ai/inference/v1/models";
 const CATALOG_TIMEOUT_MS = 10_000;
+const SYSTEMONE_PATH = "/systemone/v1";
+
+/**
+ * Every row carries its own `baseUrl` because the provider registers none; OMP
+ * reads it on dynamic models, though `ProviderModelConfig` omits the field.
+ */
+type DiscoveredModel = ProviderModelConfig & { baseUrl?: string };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -27,7 +34,43 @@ function zeroPrice(value: unknown): boolean {
 	return record?.price === 0;
 }
 
-function toModel(row: Record<string, unknown>): ProviderModelConfig | null {
+function imageInput(modalities: Record<string, unknown> | null): ("text" | "image")[] {
+	const inputs = Array.isArray(modalities?.input) ? modalities.input : [];
+	const hasImage = inputs.some(
+		(value) => value === "image" || (typeof value === "string" && value.startsWith("image/")),
+	);
+	return hasImage ? ["text", "image"] : ["text"];
+}
+
+/**
+ * A free System One model (OpenCode's `jev-*`) as a judge row. OMP appends
+ * `/v1/systemone` to a native judge's base URL, while the catalog advertises the
+ * full `<root>/systemone/v1` endpoint, so the row's base URL is the catalog root.
+ */
+function toJudgeModel(row: Record<string, unknown>, id: string): DiscoveredModel | null {
+	const systemone = asRecord(asRecord(row.api)?.systemone);
+	const endpoint = systemone && (typeof systemone.base_url === "string" ? systemone.base_url : systemone.url);
+	if (typeof endpoint !== "string") return null;
+	const route = endpoint.replace(/\/+$/, "");
+	if (!route.endsWith(SYSTEMONE_PATH)) return null;
+
+	const limit = asRecord(row.limit);
+	const contextWindow = finitePositive(limit?.context);
+	if (contextWindow === null) return null;
+
+	return {
+		id,
+		name: typeof row.name === "string" && row.name.length > 0 ? row.name : id,
+		api: "typesafe",
+		baseUrl: route.slice(0, -SYSTEMONE_PATH.length),
+		input: imageInput(asRecord(row.modalities)),
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow,
+		maxTokens: finitePositive(limit?.output) ?? contextWindow,
+	};
+}
+
+function toModel(row: Record<string, unknown>): DiscoveredModel | null {
 	const id = typeof row.id === "string" ? row.id.trim() : "";
 	if (!id || row.status === "deprecated") return null;
 
@@ -37,12 +80,14 @@ function toModel(row: Record<string, unknown>): ProviderModelConfig | null {
 	const outputCost = asRecord(text?.output);
 	if (!zeroPrice(inputCost) || !zeroPrice(outputCost)) return null;
 
+	const modalities = asRecord(row.modalities);
+	const outputs = Array.isArray(modalities?.output) ? modalities.output : [];
+	if (outputs.includes("decision")) return toJudgeModel(row, id);
+
 	const capabilities = asRecord(row.capabilities);
 	const tools = asRecord(capabilities?.tools);
 	if (tools?.supported !== true) return null;
 
-	const modalities = asRecord(row.modalities);
-	const outputs = Array.isArray(modalities?.output) ? modalities.output : [];
 	if (!outputs.includes("text")) return null;
 
 	const limit = asRecord(row.limit);
@@ -54,18 +99,17 @@ function toModel(row: Record<string, unknown>): ProviderModelConfig | null {
 	// Live catalogs spell the chat endpoint `base_url`; accept `url` too.
 	const endpoint = api && (typeof api.url === "string" ? api.url : api.base_url);
 	if (typeof endpoint !== "string" || endpoint.length === 0) return null;
+	const baseUrl = endpoint.replace(/\/+$/, "");
+	if (baseUrl.length === 0) return null;
 
-	const inputs = Array.isArray(modalities?.input) ? modalities.input : [];
-	const hasImage = inputs.some(
-		(value) => value === "image" || (typeof value === "string" && value.startsWith("image/")),
-	);
 	const reasoning = asRecord(capabilities?.reasoning);
 
 	return {
 		id,
 		name: typeof row.name === "string" && row.name.length > 0 ? row.name : id,
+		baseUrl,
 		reasoning: reasoning?.supported === true,
-		input: hasImage ? ["text", "image"] : ["text"],
+		input: imageInput(modalities),
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow,
 		maxTokens,
@@ -77,7 +121,7 @@ export function parseOpenCodeModels(body: unknown): ProviderModelConfig[] {
 	if (!Array.isArray(data)) {
 		throw new Error("The OpenCode model catalog response has no data array.");
 	}
-	const models: ProviderModelConfig[] = [];
+	const models: DiscoveredModel[] = [];
 	for (const row of data) {
 		const record = asRecord(row);
 		if (!record) continue;
