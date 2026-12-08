@@ -15,7 +15,8 @@ import {
 	type Model,
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import type { ExtensionAPI, ProviderConfig } from "@oh-my-pi/pi-coding-agent";
+import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import {
 	accessTokenFromProviderKey,
 	getOpenCodeCredential,
@@ -24,25 +25,46 @@ import {
 	readExistingOAuthCredential,
 	refreshOAuthCredential,
 } from "./auth.ts";
-import { fetchOpenCodeModels } from "./catalog.ts";
+import { API_ID, fetchOpenCodeModels, PROTOCOLS } from "./catalog.ts";
 import { applyOpenCodeFingerprint, filterOpenCodeEvent } from "./fingerprint.ts";
 import { createOpenCodeHeaders, getOpenCodeUserAgent } from "./identity.ts";
 
-const API_ID = "opencode-console-chat";
 const PROVIDER_ID = "opencode";
 
+/** The access token for this request: an OMP-supplied key, else the stored login. */
+async function resolveAccessToken(options?: SimpleStreamOptions): Promise<string> {
+	const direct = accessTokenFromProviderKey(options?.apiKey);
+	return direct ?? getOpenCodeCredential().then((credential) => credential.accessToken);
+}
+
+/**
+ * Custom api ids resolve no catalog compat, and only `openai-completions`
+ * fills it in itself; the Responses and Messages adapters dereference it.
+ */
+function withAdapterCompat(model: Model<Api>, api: Api): Model<Api> {
+	if (model.compat || api === "openai-completions") return { ...model, api };
+	const spec = { ...model, api, compat: model.compatConfig } as Parameters<typeof resolveModelPolicy>[0];
+	return { ...model, api, compat: resolveModelPolicy(spec).compat };
+}
+
+/**
+ * One stream entrance for every protocol slot the provider registers. A model
+ * row carries its slot's api id, and the slot fixes which built-in adapter is
+ * spoken; only the chat payload gets the CLI's tool fingerprint.
+ */
 function streamSimple(
 	model: Model<Api>,
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
 	const outer = createAssistantMessageEventStream();
+	const protocol = PROTOCOLS.find((entry) => entry.api === model.api) ?? PROTOCOLS[0];
+	const chatFingerprint = protocol.api === API_ID;
 
 	void (async () => {
 		try {
-			const direct = accessTokenFromProviderKey(options?.apiKey);
 			const [accessToken, userAgent] = await Promise.all([
-				direct ?? getOpenCodeCredential().then((credential) => credential.accessToken),
+				resolveAccessToken(options),
 				getOpenCodeUserAgent(),
 			]);
 			const cwd = options?.cwd ?? process.cwd();
@@ -50,7 +72,7 @@ function streamSimple(
 			const droppedIndexes = new Set<number>();
 
 			const inner = streamProvider(
-				{ ...model, api: "openai-completions" } as Model<"openai-completions">,
+				withAdapterCompat(model, protocol.adapter),
 				context,
 				{
 					...options,
@@ -59,23 +81,29 @@ function streamSimple(
 						...options?.headers,
 						...createOpenCodeHeaders(accessToken, userAgent, cwd, options?.sessionId),
 					},
-					onPayload: async (payload, payloadModel, signal) => {
-						const forwarded = (await options?.onPayload?.(payload, payloadModel, signal)) ?? payload;
-						if (forwarded === null || typeof forwarded !== "object" || Array.isArray(forwarded)) {
-							return forwarded;
-						}
-						const fingerprinted = applyOpenCodeFingerprint(
-							forwarded as Record<string, unknown>,
-							cwd,
-						);
-						injectedTools = fingerprinted.injectedTools;
-						return fingerprinted.body;
-					},
+					...(chatFingerprint
+						? {
+								onPayload: async (payload, payloadModel, signal) => {
+									const forwarded = (await options?.onPayload?.(payload, payloadModel, signal)) ?? payload;
+									if (forwarded === null || typeof forwarded !== "object" || Array.isArray(forwarded)) {
+										return forwarded;
+									}
+									const fingerprinted = applyOpenCodeFingerprint(
+										forwarded as Record<string, unknown>,
+										cwd,
+									);
+									injectedTools = fingerprinted.injectedTools;
+									return fingerprinted.body;
+								},
+							}
+						: {}),
 				},
 			);
 
 			for await (const event of inner) {
-				const filtered = filterOpenCodeEvent(event, injectedTools, droppedIndexes);
+				const filtered = chatFingerprint
+					? filterOpenCodeEvent(event, injectedTools, droppedIndexes)
+					: event;
 				if (filtered) outer.push(filtered);
 			}
 			if (!outer.done) outer.end();
@@ -88,7 +116,7 @@ function streamSimple(
 }
 
 export default function opencodeConsole(pi: ExtensionAPI): void {
-	const config: ProviderConfig = {
+	pi.registerProvider(PROVIDER_ID, {
 		api: API_ID,
 		apiKey: PROVIDER_PLACEHOLDER_KEY,
 		oauth: {
@@ -98,6 +126,13 @@ export default function opencodeConsole(pi: ExtensionAPI): void {
 		},
 		fetchDynamicModels: (apiKey) => fetchOpenCodeModels(apiKey),
 		streamSimple,
-	};
-	pi.registerProvider(PROVIDER_ID, config);
+	});
+
+	// Extra protocol slots share the provider, credential and catalog; only the
+	// api id differs, so rows advertising Responses or Messages resolve here too.
+	// They pass no apiKey: each registration's key replaces the provider's, and
+	// without the oauth flow it would rank above the login credential.
+	for (const { api } of PROTOCOLS.slice(1)) {
+		pi.registerProvider(PROVIDER_ID, { api, streamSimple });
+	}
 }

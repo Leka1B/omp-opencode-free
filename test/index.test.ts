@@ -4,7 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, test } from "node:test";
-import type { AssistantMessageEvent, Context, Model } from "@oh-my-pi/pi-ai";
+import { AuthStorage } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessageEvent, Context, Model } from "@oh-my-pi/pi-ai";
+import type { AuthCredentialStore } from "@oh-my-pi/pi-ai/auth/store";
+import type { AuthCredential, StoredAuthCredential } from "@oh-my-pi/pi-ai/auth/types";
 import type { ExtensionAPI, ProviderConfig } from "@oh-my-pi/pi-coding-agent";
 import opencodeConsole from "../src/index.ts";
 
@@ -90,23 +93,83 @@ function chunk(delta: Record<string, unknown>, finishReason: string | null = nul
 	};
 }
 
+let registrations: ProviderConfig[] = [];
+
+/** The chat slot's config; `registrations` keeps every protocol slot. */
 function registeredConfig(): ProviderConfig {
-	let captured: ProviderConfig | undefined;
+	registrations = [];
 	const pi = {
 		registerProvider(name: string, config: ProviderConfig) {
 			assert.equal(name, "opencode");
-			captured = config;
+			registrations.push(config);
 		},
 	} as unknown as ExtensionAPI;
 	opencodeConsole(pi);
-	assert.ok(captured);
-	return captured;
+	const [primary] = registrations;
+	assert.ok(primary);
+	return primary;
 }
 
 async function collect(stream: AsyncIterable<AssistantMessageEvent>): Promise<AssistantMessageEvent[]> {
 	const events: AssistantMessageEvent[] = [];
 	for await (const event of stream) events.push(event);
 	return events;
+}
+
+/** Credential rows for the host key cascade; no database is opened. */
+class MemoryCredentialStore implements AuthCredentialStore {
+	constructor(private rows: StoredAuthCredential[]) {}
+
+	close(): void {}
+
+	listAuthCredentials(provider?: string): StoredAuthCredential[] {
+		return this.rows.filter((row) => provider === undefined || row.provider === provider);
+	}
+
+	updateAuthCredential(id: number, credential: AuthCredential): void {
+		const row = this.rows.find((entry) => entry.id === id);
+		if (row) row.credential = credential;
+	}
+
+	async deleteAuthCredential(id: number): Promise<boolean> {
+		const before = this.rows.length;
+		this.rows = this.rows.filter((row) => row.id !== id);
+		return this.rows.length !== before;
+	}
+
+	tryDisableAuthCredentialIfMatches(): boolean {
+		return false;
+	}
+
+	async replaceAuthCredentials(provider: string, credentials: AuthCredential[]): Promise<StoredAuthCredential[]> {
+		this.rows = this.rows.filter((row) => row.provider !== provider);
+		this.rows.push(
+			...credentials.map((credential, index) => ({
+				id: index + 1,
+				provider,
+				credential,
+				disabledCause: null,
+			})),
+		);
+		return this.listAuthCredentials(provider);
+	}
+
+	async upsertAuthCredential(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
+		this.rows.push({ id: this.rows.length + 1, provider, credential, disabledCause: null });
+		return this.listAuthCredentials(provider);
+	}
+
+	async deleteAuthCredentials(provider: string): Promise<void> {
+		this.rows = this.rows.filter((row) => row.provider !== provider);
+	}
+
+	getCache(): string | null {
+		return null;
+	}
+
+	setCache(): void {}
+
+	cleanExpiredCache(): void {}
 }
 
 test("bridges a chat request with OpenCode identity, caller headers, and chained payload rewrites", async () => {
@@ -263,6 +326,35 @@ test("login reuses an existing OpenCode OAuth row and never opens the device flo
 	assert.ok(credentials.expires > Date.now());
 });
 
+
+test("a responses-slot row streams through the Responses adapter at its own URL with resolved compat", async () => {
+	createDatabase({ type: "key", key: "test-key-not-real" });
+	stubRegistryFetch();
+	registeredConfig();
+	const responsesModel = {
+		...model,
+		api: "opencode-console-responses",
+		baseUrl: "https://opencode.ai/inference/openai/v1",
+	} as Model<Api>;
+	let request: { url: string; init?: RequestInit } | undefined;
+	const stream = registrations[1]!.streamSimple!(responsesModel, context, {
+		maxHttpAttempts: 1,
+		fetch: async (input, init) => {
+			request = { url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url, init };
+			return new Response(JSON.stringify({ error: { message: "invalid request" } }), { status: 400 });
+		},
+	});
+
+	await collect(stream);
+	assert.ok(request);
+	// The Responses wire path: a chat payload would have gone to /chat/completions.
+	assert.equal(request.url, "https://opencode.ai/inference/openai/v1/responses");
+	const body = JSON.parse(String(request.init?.body)) as Record<string, unknown>;
+	// `input` is Responses-only; its presence proves compat let the adapter build its own body.
+	assert.ok(Array.isArray(body.input));
+	assert.equal(body.messages, undefined);
+});
+
 test("registers no provider-wide base URL, so each live row keeps its own", async () => {
 	createDatabase({ type: "key", key: "test-key-not-real" });
 	globalThis.fetch = (async (input: string | URL | Request) => {
@@ -301,6 +393,16 @@ test("registers no provider-wide base URL, so each live row keeps its own", asyn
 
 	const config = registeredConfig();
 	assert.equal(config.baseUrl, undefined);
+	assert.deepEqual(
+		registrations.map((entry) => entry.api),
+		["opencode-console-chat", "opencode-console-responses", "opencode-console-messages"],
+	);
+	assert.equal(registrations[1]!.streamSimple, config.streamSimple);
+	// An apiKey on an extra slot would outrank the login credential provider-wide.
+	assert.deepEqual(
+		registrations.slice(1).map((entry) => entry.apiKey),
+		[undefined, undefined],
+	);
 	const fetchModels = config.fetchDynamicModels;
 	assert.ok(fetchModels);
 	const models = await fetchModels("test-key-not-real");
@@ -311,6 +413,41 @@ test("registers no provider-wide base URL, so each live row keeps its own", asyn
 			["judge-free", "https://opencode.ai/inference"],
 		],
 	);
+});
+
+test("extra protocol slots leave the stored login as the provider key", async () => {
+	registeredConfig();
+	// The extension's own auth.ts must not be consulted: the host resolves the key.
+	process.env.OPENCODE_DB = path.join(sandbox(), "missing.db");
+	const authStorage = new AuthStorage(
+		new MemoryCredentialStore([
+			{
+				id: 1,
+				provider: "opencode",
+				disabledCause: null,
+				credential: {
+					type: "oauth",
+					access: "oauth-access-token",
+					refresh: "refresh-token",
+					expires: Date.now() + 3_600_000,
+				},
+			},
+		]),
+	);
+	try {
+		await authStorage.credentials.reload();
+		// Mirrors ModelRegistry: a keyed slot carrying oauth installs a fallback key,
+		// a keyed slot without oauth outranks the login, an unkeyed slot adds nothing.
+		for (const entry of registrations) {
+			if (entry.apiKey) authStorage.keys.setConfig("opencode", entry.apiKey, { fallback: Boolean(entry.oauth) });
+		}
+		assert.equal(await authStorage.keys.get("opencode"), "oauth-access-token");
+		// The shadowing this guards against: one keyed slot without oauth wins.
+		authStorage.keys.setConfig("opencode", "external-opencode-console");
+		assert.equal(await authStorage.keys.get("opencode"), "external-opencode-console");
+	} finally {
+		authStorage.close();
+	}
 });
 
 test("a supplied OAuth token streams without touching the credential database", async () => {

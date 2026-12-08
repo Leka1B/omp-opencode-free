@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
-import { register } from "node:module";
+import { createRequire, register } from "node:module";
+
+// Bun modules use bare require(); the Responses adapter's websocket module does.
+globalThis.require ??= createRequire(import.meta.url);
 
 // Node cannot import the host packages' Bun-targeted TypeScript directly, so
 // the loader handles their modules and this shim covers the Bun globals they
