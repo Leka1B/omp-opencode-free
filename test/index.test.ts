@@ -354,6 +354,12 @@ test("a responses-slot row streams through the Responses adapter at its own URL 
 	// `input` is Responses-only; its presence proves compat let the adapter build its own body.
 	assert.ok(Array.isArray(body.input));
 	assert.equal(body.messages, undefined);
+	// The free gate wants the CLI's flat, non-strict roster and an env block.
+	const tools = body.tools as Array<{ type: string; name: string; strict?: boolean }>;
+	assert.equal(tools.length, 11);
+	assert.ok(tools.every((tool) => tool.type === "function" && tool.strict === false));
+	assert.match(String(body.instructions), /<env>\nWorking directory: .+\n<\/env>/);
+	assert.equal(body.stream, true);
 });
 
 test("a messages-slot row keeps OpenCode identity on the Messages adapter", async () => {

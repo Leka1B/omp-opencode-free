@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AssistantMessage, AssistantMessageEvent, StopReason, ToolCall } from "@oh-my-pi/pi-ai";
-import { applyOpenCodeFingerprint, filterOpenCodeEvent } from "../src/fingerprint.ts";
+import { applyOpenCodeFingerprint, applyOpenCodeResponsesFingerprint, filterOpenCodeEvent } from "../src/fingerprint.ts";
 
 const ROSTER = ["glob", "read", "bash", "edit", "write", "grep", "skill", "task", "todowrite", "webfetch", "websearch"];
 
@@ -280,4 +280,70 @@ test("max_completion_tokens removes max_tokens, otherwise max_tokens rides throu
 
 	const onlyMax = applyOpenCodeFingerprint({ messages: [{ role: "user", content: "x" }], max_tokens: 50 }, "/w").body;
 	assert.equal(onlyMax.max_tokens, 50);
+});
+
+test("a Responses payload gains flat strict-false tools and an env block in instructions", () => {
+	const payload: Record<string, unknown> = {
+		model: "subq-savant-1.4-free",
+		input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }],
+		temperature: 0.7,
+		top_p: 0.9,
+	};
+
+	const { body, injectedTools } = applyOpenCodeResponsesFingerprint(payload, "/tmp/project");
+	const tools = body.tools as Array<Record<string, any>>;
+
+	assert.deepEqual([...injectedTools], ROSTER);
+	assert.deepEqual(tools.map((tool) => tool.name), ROSTER);
+	assert.equal(tools.length, 11);
+	assert.ok(tools.every((tool) => tool.type === "function" && tool.strict === false && tool.function === undefined));
+	assert.equal(body.stream, true);
+	assert.equal(body.store, false);
+	assert.deepEqual(body.include, ["reasoning.encrypted_content"]);
+	assert.equal("tool_choice" in body, false);
+	assert.equal("temperature" in body, false);
+	assert.equal("top_p" in body, false);
+	assert.match(String(body.instructions), /<env>\nWorking directory: \/tmp\/project\n<\/env>/);
+
+	// The caller's payload is untouched.
+	assert.equal("tools" in payload, false);
+	assert.equal(payload.temperature, 0.7);
+});
+
+test("a Responses developer message carries the env block and caller tools stay", () => {
+	const callerTool = { type: "function", name: "read", description: "caller read", parameters: { type: "object" } };
+	const input = [
+		{ type: "message", role: "developer", content: [{ type: "input_text", text: "You are helpful." }] },
+		{ type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
+	];
+	const { body, injectedTools } = applyOpenCodeResponsesFingerprint({ input, tools: [callerTool] }, "/w");
+
+	assert.equal(injectedTools.has("read"), false);
+	assert.equal(injectedTools.size, 10);
+	const tools = body.tools as Array<Record<string, any>>;
+	assert.deepEqual(tools[0], { ...callerTool, strict: false });
+	assert.deepEqual(tools.slice(1).map((tool) => tool.name), ROSTER.filter((name) => name !== "read"));
+
+	const developer = (body.input as Array<Record<string, any>>)[0];
+	assert.match(String(developer.content[0].text), /^You are helpful\.\n\n<env>/);
+	assert.equal(developer.content[0].text.match(/<env>/g)?.length, 1);
+
+	const second = applyOpenCodeResponsesFingerprint(body, "/w");
+	assert.equal(second.injectedTools.size, 0);
+	assert.equal((second.body.tools as unknown[]).length, 11);
+	assert.deepEqual(second.body.include, ["reasoning.encrypted_content"]);
+});
+
+test("a Responses edit tool is rewritten to the CLI's argument names", () => {
+	const edit = {
+		type: "function",
+		name: "edit",
+		description: "Edit a file.",
+		parameters: { type: "object", properties: { path: { type: "string" }, old_string: { type: "string" } } },
+	};
+	const body = applyOpenCodeResponsesFingerprint({ tools: [edit] }, "/w").body;
+	const parameters = (body.tools as Array<Record<string, any>>)[0].parameters;
+	assert.deepEqual(parameters.required, ["path", "oldString", "newString", "i"]);
+	assert.equal(parameters.properties.old_string, undefined);
+	assert.equal((body.tools as Array<Record<string, any>>)[0].strict, false);
 });

@@ -26,7 +26,7 @@ import {
 	refreshOAuthCredential,
 } from "./auth.ts";
 import { API_ID, fetchOpenCodeModels, PROTOCOLS } from "./catalog.ts";
-import { applyOpenCodeFingerprint, filterOpenCodeEvent } from "./fingerprint.ts";
+import { applyOpenCodeFingerprint, applyOpenCodeResponsesFingerprint, filterOpenCodeEvent } from "./fingerprint.ts";
 import { createOpenCodeHeaders, getOpenCodeUserAgent } from "./identity.ts";
 
 const PROVIDER_ID = "opencode";
@@ -76,7 +76,12 @@ function streamSimple(
 ): AssistantMessageEventStream {
 	const outer = createAssistantMessageEventStream();
 	const protocol = PROTOCOLS.find((entry) => entry.api === model.api) ?? PROTOCOLS[0];
-	const chatFingerprint = protocol.api === API_ID;
+	const fingerprint =
+		protocol.api === API_ID
+			? applyOpenCodeFingerprint
+			: protocol.adapter === "openai-responses"
+				? applyOpenCodeResponsesFingerprint
+				: undefined;
 
 	void (async () => {
 		try {
@@ -98,17 +103,14 @@ function streamSimple(
 						...options?.headers,
 						...createOpenCodeHeaders(accessToken, userAgent, cwd, options?.sessionId),
 					},
-					...(chatFingerprint
+					...(fingerprint
 						? {
 								onPayload: async (payload, payloadModel, signal) => {
 									const forwarded = (await options?.onPayload?.(payload, payloadModel, signal)) ?? payload;
 									if (forwarded === null || typeof forwarded !== "object" || Array.isArray(forwarded)) {
 										return forwarded;
 									}
-									const fingerprinted = applyOpenCodeFingerprint(
-										forwarded as Record<string, unknown>,
-										cwd,
-									);
+									const fingerprinted = fingerprint(forwarded as Record<string, unknown>, cwd);
 									injectedTools = fingerprinted.injectedTools;
 									return fingerprinted.body;
 								},
@@ -118,7 +120,7 @@ function streamSimple(
 			);
 
 			for await (const event of inner) {
-				const filtered = chatFingerprint
+				const filtered = fingerprint
 					? filterOpenCodeEvent(event, injectedTools, droppedIndexes)
 					: event;
 				if (filtered) outer.push(filtered);

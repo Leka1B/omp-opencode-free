@@ -241,6 +241,27 @@ function chatSystemSegments(body: Record<string, unknown>): SystemText[] {
 	return [stringSegment(added, "content")];
 }
 
+/**
+ * The Responses adapter puts the system prompt in `instructions`, or in
+ * `developer`/`system` input items when the model policy asks for them.
+ */
+function responsesSystemSegments(body: Record<string, unknown>): SystemText[] {
+	const segments: SystemText[] = [];
+	if (typeof body.instructions === "string" && body.instructions !== "") {
+		segments.push(stringSegment(body, "instructions"));
+	}
+	if (Array.isArray(body.input)) {
+		for (const item of body.input) {
+			if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+			const role = (item as Record<string, unknown>).role;
+			if (role === "developer" || role === "system") segments.push(...contentSegments(item as Record<string, unknown>));
+		}
+	}
+	if (segments.length > 0) return segments;
+	body.instructions = "";
+	return [stringSegment(body, "instructions")];
+}
+
 /** Drop every env block and stray tag from `text`, keeping one pair verbatim. */
 function stripEnvBlocks(text: string, keep?: { start: number; end: number }): string {
 	const strip = (part: string): string => part.replace(ENV_PAIR_RE, "").replace(ENV_TAG_RE, "");
@@ -259,8 +280,7 @@ function stripEnvBlocks(text: string, keep?: { start: number; end: number }): st
  * both rides through byte-for-byte; anything else is folded into the last
  * system message.
  */
-function ensureEnvBlock(body: Record<string, unknown>, cwd: string): void {
-	const segments = chatSystemSegments(body);
+function ensureEnvBlock(segments: SystemText[], cwd: string): void {
 	if (segments.length === 0) return;
 	const blocks: Array<{ segment: number; start: number; end: number; body: string }> = [];
 	segments.forEach((segment, index) => {
@@ -299,10 +319,15 @@ function rewriteEditSchema(tool: unknown, def: Def): void {
 	if (!tool || typeof tool !== "object" || Array.isArray(tool)) return;
 	const rec = tool as Record<string, unknown>;
 	const fn = rec.function;
-	if (!fn || typeof fn !== "object" || Array.isArray(fn)) return;
-	const fnRec = fn as Record<string, unknown>;
-	if (typeof fnRec.name !== "string" || fnRec.name.toLowerCase() !== "edit") return;
-	fnRec.parameters = structuredClone(def.parameters);
+	if (fn && typeof fn === "object" && !Array.isArray(fn)) {
+		const fnRec = fn as Record<string, unknown>;
+		if (typeof fnRec.name !== "string" || fnRec.name.toLowerCase() !== "edit") return;
+		fnRec.parameters = structuredClone(def.parameters);
+		return;
+	}
+	if (rec.type === "function" && typeof rec.name === "string" && rec.name.toLowerCase() === "edit") {
+		rec.parameters = structuredClone(def.parameters);
+	}
 }
 
 function isInjected(name: string | undefined, injectedTools: ReadonlySet<string>): boolean {
@@ -336,7 +361,7 @@ export function applyOpenCodeFingerprint(
 		injectedTools.add(name);
 	}
 
-	ensureEnvBlock(out, cwd);
+	ensureEnvBlock(chatSystemSegments(out), cwd);
 
 	out.stream = true;
 	delete out.stream_options;
@@ -349,6 +374,55 @@ export function applyOpenCodeFingerprint(
 	delete out.top_p;
 	delete out.reasoning_effort;
 	if (out.max_completion_tokens !== undefined) delete out.max_tokens;
+
+	return { body: out, injectedTools };
+}
+
+/**
+ * The Responses flavor of the same gate: flat function tools that carry an
+ * explicit `strict: false`, and an `<env>` block in the system text. The
+ * chat-shaped roster is rejected here, so the tools are replayed flattened.
+ */
+export function applyOpenCodeResponsesFingerprint(
+	body: Record<string, unknown>,
+	cwd: string,
+): { body: Record<string, unknown>; injectedTools: Set<string> } {
+	const out = structuredClone(body);
+	const tools: unknown[] = Array.isArray(out.tools) ? out.tools : ((out.tools = []) as unknown[]);
+	const present = new Set<string>();
+	for (const tool of tools) {
+		const name = toolNameOf(tool);
+		if (!name) continue;
+		present.add(name.toLowerCase());
+		const rec = tool as Record<string, unknown>;
+		if (rec.type === "function") rec.strict = false;
+		if (name.toLowerCase() === "edit") rewriteEditSchema(tool, ROSTER.find(([rosterName]) => rosterName === "edit")![1]);
+	}
+	const injectedTools = new Set<string>();
+	for (const [name, def] of ROSTER) {
+		if (present.has(name)) continue;
+		tools.push({
+			type: "function",
+			name,
+			description: def.description,
+			parameters: structuredClone(def.parameters),
+			strict: false,
+		});
+		present.add(name);
+		injectedTools.add(name);
+	}
+
+	ensureEnvBlock(responsesSystemSegments(out), cwd);
+
+	// OpenCode's own Responses host runs stateless and carries reasoning back
+	// encrypted; without this the adapter cannot replay reasoning across turns.
+	out.store = false;
+	const include = Array.isArray(out.include) ? out.include.filter((entry) => typeof entry === "string") : [];
+	out.include = Array.from(new Set([...include, "reasoning.encrypted_content"]));
+	out.stream = true;
+	delete out.stream_options;
+	delete out.temperature;
+	delete out.top_p;
 
 	return { body: out, injectedTools };
 }
