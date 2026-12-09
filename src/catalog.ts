@@ -68,7 +68,8 @@ function chatRoute(row: Record<string, unknown>): { api: string; baseUrl: string
 	for (const { catalog, api } of PROTOCOLS) {
 		const entry = asRecord(apis?.[catalog]);
 		// Live catalogs spell the endpoint `base_url`; accept `url` too.
-		const endpoint = entry && (typeof entry.url === "string" ? entry.url : entry.base_url);
+		const endpoint =
+			entry && (typeof entry.url === "string" && entry.url.length > 0 ? entry.url : entry.base_url);
 		if (typeof endpoint !== "string" || endpoint.length === 0) continue;
 		const baseUrl = endpoint.replace(/\/+$/, "");
 		if (baseUrl.length > 0) return { api, baseUrl };
@@ -83,8 +84,12 @@ function chatRoute(row: Record<string, unknown>): { api: string; baseUrl: string
  */
 function toJudgeModel(row: Record<string, unknown>, id: string): DiscoveredModel | null {
 	const systemone = asRecord(asRecord(row.api)?.systemone);
-	const endpoint = systemone && (typeof systemone.base_url === "string" ? systemone.base_url : systemone.url);
-	if (typeof endpoint !== "string") return null;
+	const endpoint =
+		systemone &&
+		(typeof systemone.base_url === "string" && systemone.base_url.length > 0
+			? systemone.base_url
+			: systemone.url);
+	if (typeof endpoint !== "string" || endpoint.length === 0) return null;
 	const route = endpoint.replace(/\/+$/, "");
 	if (!route.endsWith(SYSTEMONE_PATH)) return null;
 

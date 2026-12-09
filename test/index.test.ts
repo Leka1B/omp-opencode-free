@@ -10,6 +10,7 @@ import type { AuthCredentialStore } from "@oh-my-pi/pi-ai/auth/store";
 import type { AuthCredential, StoredAuthCredential } from "@oh-my-pi/pi-ai/auth/types";
 import type { ExtensionAPI, ProviderConfig } from "@oh-my-pi/pi-coding-agent";
 import opencodeConsole from "../src/index.ts";
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 
 const originalDb = process.env.OPENCODE_DB;
 const originalFetch = globalThis.fetch;
@@ -353,6 +354,101 @@ test("a responses-slot row streams through the Responses adapter at its own URL 
 	// `input` is Responses-only; its presence proves compat let the adapter build its own body.
 	assert.ok(Array.isArray(body.input));
 	assert.equal(body.messages, undefined);
+});
+
+test("a messages-slot row keeps OpenCode identity on the Messages adapter", async () => {
+	createDatabase({ type: "key", key: "test-key-not-real" });
+	stubRegistryFetch();
+	registeredConfig();
+	const messagesModel = {
+		...model,
+		id: "claude-sonnet-4-6",
+		api: "opencode-console-messages",
+		baseUrl: "https://opencode.ai/inference/anthropic",
+		reasoning: true,
+	} as Model<Api>;
+	let request: { url: string; init?: RequestInit } | undefined;
+	const stream = registrations[2]!.streamSimple!(messagesModel, context, {
+		reasoning: "high" as Effort,
+		maxHttpAttempts: 1,
+		fetch: async (input, init) => {
+			request = { url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url, init };
+			return new Response(JSON.stringify({ error: { message: "invalid request" } }), { status: 400 });
+		},
+	});
+
+	await collect(stream);
+	assert.ok(request);
+	// Non-OAuth Messages requests append only /v1/messages; OAuth adds ?beta=true.
+	assert.equal(request.url, "https://opencode.ai/inference/anthropic/v1/messages");
+	const headers = new Headers(request.init?.headers);
+	assert.match(headers.get("authorization") ?? "", /^Bearer /);
+	assert.match(headers.get("user-agent") ?? "", /^opencode\//);
+	assert.equal(headers.get("x-app"), "cli");
+	assert.equal(headers.get("x-anthropic-billing-header"), null);
+	const body = JSON.parse(String(request.init?.body)) as Record<string, unknown>;
+	assert.equal(body.system, undefined);
+	assert.doesNotMatch(JSON.stringify(body), /You are Claude Code/);
+	// Adaptive thinking is the Messages policy for this Claude row; the
+	// custom api's ladder would have selected budget thinking instead.
+	assert.deepEqual(body.thinking, { type: "adaptive" });
+	assert.deepEqual(body.output_config, { effort: "high" });
+});
+
+test("a non-Claude messages row gets budget thinking from the Messages policy", async () => {
+	createDatabase({ type: "key", key: "test-key-not-real" });
+	stubRegistryFetch();
+	registeredConfig();
+	const messagesModel = {
+		...model,
+		id: "free-unknown",
+		api: "opencode-console-messages",
+		baseUrl: "https://opencode.ai/inference/anthropic",
+		reasoning: true,
+	} as Model<Api>;
+	let request: { url: string; init?: RequestInit } | undefined;
+	const stream = registrations[2]!.streamSimple!(messagesModel, context, {
+		reasoning: "high" as Effort,
+		maxHttpAttempts: 1,
+		fetch: async (input, init) => {
+			request = { url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url, init };
+			return new Response(JSON.stringify({ error: { message: "invalid request" } }), { status: 400 });
+		},
+	});
+
+	await collect(stream);
+	assert.ok(request);
+	const body = JSON.parse(String(request.init?.body)) as Record<string, unknown>;
+	assert.equal((body.thinking as { type?: string } | undefined)?.type, "enabled");
+	assert.equal(body.output_config, undefined);
+});
+
+test("a responses-slot row takes the Responses thinking ladder", async () => {
+	createDatabase({ type: "key", key: "test-key-not-real" });
+	stubRegistryFetch();
+	registeredConfig();
+	const responsesModel = {
+		...model,
+		id: "free-unknown",
+		api: "opencode-console-responses",
+		baseUrl: "https://opencode.ai/inference/openai/v1",
+		reasoning: true,
+	} as Model<Api>;
+	let request: { url: string; init?: RequestInit } | undefined;
+	const stream = registrations[1]!.streamSimple!(responsesModel, context, {
+		reasoning: "xhigh" as Effort,
+		maxHttpAttempts: 1,
+		fetch: async (input, init) => {
+			request = { url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url, init };
+			return new Response(JSON.stringify({ error: { message: "invalid request" } }), { status: 400 });
+		},
+	});
+
+	await collect(stream);
+	assert.ok(request);
+	const body = JSON.parse(String(request.init?.body)) as Record<string, unknown>;
+	// xhigh is only in the resolved Responses ladder, not the custom api's.
+	assert.equal((body.reasoning as { effort?: string } | undefined)?.effort, "xhigh");
 });
 
 test("registers no provider-wide base URL, so each live row keeps its own", async () => {

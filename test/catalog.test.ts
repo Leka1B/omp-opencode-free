@@ -187,6 +187,35 @@ test("gives every catalog row its own base URL", () => {
 	);
 });
 
+test("prefers a non-empty url but falls back to the other endpoint field", () => {
+	const models = parseOpenCodeModels({
+		data: [
+			catalogRow("empty-url-chat", {
+				api: { "chat-completions": { url: "", base_url: "https://example.test/fallback/v1" } },
+			}),
+			catalogRow("both-chat", {
+				api: {
+					"chat-completions": {
+						url: "https://example.test/url-wins/v1",
+						base_url: "https://example.test/loses/v1",
+					},
+				},
+			}),
+			judgeRow("empty-base-url-judge", {
+				api: { systemone: { base_url: "", url: "https://opencode.ai/inference/systemone/v1" } },
+			}),
+		],
+	});
+	assert.deepEqual(
+		models.map((model) => [model.id, "baseUrl" in model ? model.baseUrl : undefined]),
+		[
+			["empty-url-chat", "https://example.test/fallback/v1"],
+			["both-chat", "https://example.test/url-wins/v1"],
+			["empty-base-url-judge", "https://opencode.ai/inference"],
+		],
+	);
+});
+
 test("rejects a response without a data array", () => {
 	for (const body of [null, {}, { data: {} }, { data: "nope" }]) {
 		assert.throws(() => parseOpenCodeModels(body), /data array/);

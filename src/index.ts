@@ -40,11 +40,28 @@ async function resolveAccessToken(options?: SimpleStreamOptions): Promise<string
 /**
  * Custom api ids resolve no catalog compat, and only `openai-completions`
  * fills it in itself; the Responses and Messages adapters dereference it.
+ * Their thinking policy must also come from the adapter api: the custom row's
+ * ladder is derived for an api with no rules, and its explicit efforts would
+ * win over the adapter's identity-derived ones. Messages models are marked
+ * non-OAuth too, because the host assumes OAuth for `anthropic-messages`, and
+ * that swaps OpenCode's identity headers for Claude Code's.
  */
 function withAdapterCompat(model: Model<Api>, api: Api): Model<Api> {
-	if (model.compat || api === "openai-completions") return { ...model, api };
-	const spec = { ...model, api, compat: model.compatConfig } as Parameters<typeof resolveModelPolicy>[0];
-	return { ...model, api, compat: resolveModelPolicy(spec).compat };
+	if (api === "openai-completions") return { ...model, api };
+	const spec = {
+		...model,
+		api,
+		compat: model.compatConfig,
+		thinking: undefined,
+	} as Parameters<typeof resolveModelPolicy>[0];
+	const policy = resolveModelPolicy(spec);
+	return {
+		...model,
+		api,
+		compat: model.compat ?? policy.compat,
+		thinking: policy.thinking,
+		...(api === "anthropic-messages" ? { isOAuth: false } : {}),
+	};
 }
 
 /**
