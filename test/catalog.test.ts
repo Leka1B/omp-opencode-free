@@ -103,6 +103,10 @@ test("maps free tool-bearing chat models and skips every other catalog row", () 
 			catalogRow("image-output", { modalities: { input: ["text"], output: ["image"] } }),
 			catalogRow("no-limits", { limit: {} }),
 			catalogRow("responses-only", { api: { responses: { url: "https://example.test/v1" } } }),
+			catalogRow("messages-only", {
+				api: { messages: { base_url: "https://example.test/messages/v1/" } },
+			}),
+			catalogRow("live-only", { api: { live: { url: "https://example.test/live" } } }),
 			null,
 			"garbage",
 		],
@@ -110,10 +114,11 @@ test("maps free tool-bearing chat models and skips every other catalog row", () 
 
 	assert.deepEqual(
 		models.map((model) => model.id),
-		["vision-free", "url-model"],
+		["vision-free", "url-model", "responses-only", "messages-only"],
 	);
 	const vision = models[0]!;
 	assert.equal(vision.name, "Vision Free");
+	assert.equal(vision.api, "opencode-console-chat");
 	assert.equal(vision.reasoning, true);
 	assert.deepEqual(vision.input, ["text", "image"]);
 	assert.deepEqual(vision.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
@@ -123,6 +128,18 @@ test("maps free tool-bearing chat models and skips every other catalog row", () 
 	const urlModel = models[1]!;
 	assert.equal("baseUrl" in vision ? vision.baseUrl : undefined, "https://opencode.ai/inference/v1");
 	assert.equal("baseUrl" in urlModel ? urlModel.baseUrl : undefined, "https://example.test/v1");
+	const responsesOnly = models[2]!;
+	assert.equal(responsesOnly.api, "opencode-console-responses");
+	assert.equal(
+		"baseUrl" in responsesOnly ? responsesOnly.baseUrl : undefined,
+		"https://example.test/v1",
+	);
+	const messagesOnly = models[3]!;
+	assert.equal(messagesOnly.api, "opencode-console-messages");
+	assert.equal(
+		"baseUrl" in messagesOnly ? messagesOnly.baseUrl : undefined,
+		"https://example.test/messages/v1",
+	);
 });
 
 test("maps free System One decision models as native judges", () => {
@@ -167,6 +184,35 @@ test("gives every catalog row its own base URL", () => {
 	assert.deepEqual(
 		models.map((model) => ("baseUrl" in model ? model.baseUrl : undefined)),
 		["https://opencode.ai/inference/v1", "https://opencode.ai/inference"],
+	);
+});
+
+test("prefers a non-empty url but falls back to the other endpoint field", () => {
+	const models = parseOpenCodeModels({
+		data: [
+			catalogRow("empty-url-chat", {
+				api: { "chat-completions": { url: "", base_url: "https://example.test/fallback/v1" } },
+			}),
+			catalogRow("both-chat", {
+				api: {
+					"chat-completions": {
+						url: "https://example.test/url-wins/v1",
+						base_url: "https://example.test/loses/v1",
+					},
+				},
+			}),
+			judgeRow("empty-base-url-judge", {
+				api: { systemone: { base_url: "", url: "https://opencode.ai/inference/systemone/v1" } },
+			}),
+		],
+	});
+	assert.deepEqual(
+		models.map((model) => [model.id, "baseUrl" in model ? model.baseUrl : undefined]),
+		[
+			["empty-url-chat", "https://example.test/fallback/v1"],
+			["both-chat", "https://example.test/url-wins/v1"],
+			["empty-base-url-judge", "https://opencode.ai/inference"],
+		],
 	);
 });
 

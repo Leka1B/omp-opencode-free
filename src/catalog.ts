@@ -43,14 +43,53 @@ function imageInput(modalities: Record<string, unknown> | null): ("text" | "imag
 }
 
 /**
+ * One entry per catalog protocol the free gate serves: the key under `api`, the
+ * provider API id registered as that protocol's slot, and the built-in OMP
+ * adapter the slot delegates to. Slot ids must stay distinct from every OMP
+ * built-in api: the custom-API registry is global by string, so registering a
+ * stream under a built-in name would shadow that adapter for every provider.
+ */
+export const PROTOCOLS = [
+	{ catalog: "chat-completions", api: "opencode-console-chat", adapter: "openai-completions" },
+	{ catalog: "responses", api: "opencode-console-responses", adapter: "openai-responses" },
+	{ catalog: "messages", api: "opencode-console-messages", adapter: "anthropic-messages" },
+] as const;
+
+export const API_ID = PROTOCOLS[0].api;
+const SYSTEMONE_API = "typesafe";
+
+/**
+ * The endpoint a catalog row advertises, as `{ api, baseUrl }`. Free rows on
+ * the chat, Responses and Messages protocols all reach the same free gate;
+ * rows advertising only other protocols (live, images, ...) are skipped.
+ */
+function chatRoute(row: Record<string, unknown>): { api: string; baseUrl: string } | null {
+	const apis = asRecord(row.api);
+	for (const { catalog, api } of PROTOCOLS) {
+		const entry = asRecord(apis?.[catalog]);
+		// Live catalogs spell the endpoint `base_url`; accept `url` too.
+		const endpoint =
+			entry && (typeof entry.url === "string" && entry.url.length > 0 ? entry.url : entry.base_url);
+		if (typeof endpoint !== "string" || endpoint.length === 0) continue;
+		const baseUrl = endpoint.replace(/\/+$/, "");
+		if (baseUrl.length > 0) return { api, baseUrl };
+	}
+	return null;
+}
+
+/**
  * A free System One model (OpenCode's `jev-*`) as a judge row. OMP appends
  * `/v1/systemone` to a native judge's base URL, while the catalog advertises the
  * full `<root>/systemone/v1` endpoint, so the row's base URL is the catalog root.
  */
 function toJudgeModel(row: Record<string, unknown>, id: string): DiscoveredModel | null {
 	const systemone = asRecord(asRecord(row.api)?.systemone);
-	const endpoint = systemone && (typeof systemone.base_url === "string" ? systemone.base_url : systemone.url);
-	if (typeof endpoint !== "string") return null;
+	const endpoint =
+		systemone &&
+		(typeof systemone.base_url === "string" && systemone.base_url.length > 0
+			? systemone.base_url
+			: systemone.url);
+	if (typeof endpoint !== "string" || endpoint.length === 0) return null;
 	const route = endpoint.replace(/\/+$/, "");
 	if (!route.endsWith(SYSTEMONE_PATH)) return null;
 
@@ -61,7 +100,7 @@ function toJudgeModel(row: Record<string, unknown>, id: string): DiscoveredModel
 	return {
 		id,
 		name: typeof row.name === "string" && row.name.length > 0 ? row.name : id,
-		api: "typesafe",
+		api: SYSTEMONE_API,
 		baseUrl: route.slice(0, -SYSTEMONE_PATH.length),
 		input: imageInput(asRecord(row.modalities)),
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -95,19 +134,16 @@ function toModel(row: Record<string, unknown>): DiscoveredModel | null {
 	const maxTokens = finitePositive(limit?.output);
 	if (contextWindow === null || maxTokens === null) return null;
 
-	const api = asRecord(asRecord(row.api)?.["chat-completions"]);
-	// Live catalogs spell the chat endpoint `base_url`; accept `url` too.
-	const endpoint = api && (typeof api.url === "string" ? api.url : api.base_url);
-	if (typeof endpoint !== "string" || endpoint.length === 0) return null;
-	const baseUrl = endpoint.replace(/\/+$/, "");
-	if (baseUrl.length === 0) return null;
+	const route = chatRoute(row);
+	if (route === null) return null;
 
 	const reasoning = asRecord(capabilities?.reasoning);
 
 	return {
 		id,
 		name: typeof row.name === "string" && row.name.length > 0 ? row.name : id,
-		baseUrl,
+		api: route.api,
+		baseUrl: route.baseUrl,
 		reasoning: reasoning?.supported === true,
 		input: imageInput(modalities),
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
